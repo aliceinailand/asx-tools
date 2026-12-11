@@ -306,8 +306,7 @@ deleted_count
         printf '%s\n' "$ext" >> "$type_tmp"
       fi
 
-    printf '%12s    %-10s   %-24s   %-4s   %s\n' "$(human_size "$size")" "$ext" "$mime" "$status" "$f" >>
-"$file_tmp"
+    printf '%12s    %-10s   %-24s   %-4s   %s\n' "$(human_size "$size")" "$ext" "$mime" "$status" "$f" >> "$file_tmp"
 
   done < <(
     if [[ "$recursive" -eq 1 ]]; then

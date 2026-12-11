@@ -13,3 +13,5 @@ The script requires Bash and uses `stat`, `sha256sum`, and Python with PyMuPDF (
 ## Source status
 
 This is the standalone `findex` script found in the ChatGPT FTools folder, renamed to `asx-index`. The generated report directory was renamed from `findexsub` to `asx-index-sub`. No behavior test or clean-install test is claimed for this publication.
+
+The merged PDF export also contains a separate `findexmath` helper, but its extracted Python text has damaged indentation and it is not wired to this standalone script. It was left out rather than published as runnable code.
