@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+#
+# asx-index - simple file content indexer with visual/ocr radar
+#
+# This script produces a report for each input file summarizing basic
+# metadata (size, modification time, SHA256) and, for PDFs, a small
+# set of metrics about the number of pages with extracted text versus
+# pages with no text.  It also counts image occurrences per page using
+# PyMuPDF and flags pages where no text was extracted.  Reports are
+# written into an `asx-index-sub` folder alongside each source file.
+#
+# Usage:
+#   ./asx-index file1.pdf file2.pdf ...
+#
+
+if [ "$#" -eq 0 ]; then
+  echo "Usage: $0 FILE..." >&2
+  exit 1
+fi
+
+for src in "$@"; do
+  # Clean path; accept file:// and quoted values
+  cleaned="${src#file://}"
+  cleaned="${cleaned#\"}"
+  cleaned="${cleaned%\"}"
+  cleaned="${cleaned#\'}"
+  cleaned="${cleaned%\'}"
+  if [ ! -f "$cleaned" ]; then
+    echo "SKIP missing path: $cleaned" >&2
+    continue
+  fi
+  # Determine output folder
+  dname=$(dirname "$cleaned")
+  bname=$(basename "$cleaned")
+  outdir="$dname/asx-index-sub"
+  mkdir -p "$outdir"
+  report="$outdir/${bname}-index.txt"
+
+  # Basic file stats
+  size=$(stat -c %s "$cleaned")
+  mtime=$(stat -c %y "$cleaned")
+  sha256=$(sha256sum "$cleaned" | awk '{print $1}')
+
+  # Write metadata header
+  {
+    echo "FILE:        $cleaned"
+    echo "Size:        $size bytes"
+    echo "Modified:    $mtime"
+    echo "SHA256:      $sha256"
+  } >"$report"
+
+  # Determine extension
+  ext="${cleaned##*.}"
+  ext=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
+
+  if [ "$ext" = "pdf" ]; then
+    # Use Python to gather PDF metrics: page count, text vs no-text pages, image counts
+    python3 - "$cleaned" "$report" <<'PY'
+import sys, fitz, os, json, re
+pdf_path = sys.argv[1]
+out_path = sys.argv[2]
+try:
+    doc = fitz.open(pdf_path)
+except Exception as e:
+    with open(out_path, "a") as fh:
+        fh.write("\nPDF INFO\n")
+        fh.write("Error opening PDF: %s\n" % (e,))
+    sys.exit(0)
+
+total_pages = doc.page_count
+text_pages = 0
+no_text = []
+image_pages = []
+for i in range(total_pages):
+    page = doc.load_page(i)
+    text = page.get_text().strip()
+    if text:
+        text_pages += 1
+    else:
+        no_text.append(i+1)
+    images = page.get_images(full=True)
+    if images:
+        image_pages.append((i+1, len(images)))
+
+with open(out_path, "a", encoding="utf-8") as fh:
+    fh.write("\nPDF INFO\n")
+    fh.write("Total pages: %d\n" % total_pages)
+    fh.write("Pages with text: %d\n" % text_pages)
+    fh.write("Pages without text: %d\n" % len(no_text))
+    if no_text:
+        fh.write("No text pages: %s" % (", ".join(str(n) for n in no_text[:20])))
+        if len(no_text) > 20:
+            fh.write(" ...")
+        fh.write("\n")
+    if image_pages:
+        fh.write("Pages with images: %d\n" % len(image_pages))
+        fh.write("Image pages sample:\n")
+        for pg, cnt in image_pages[:10]:
+            fh.write("  Page %d: %d images\n" % (pg, cnt))
+PY
+  fi
+done
+
+exit 0
