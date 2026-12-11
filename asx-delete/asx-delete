@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+asx-delete - safe file quarantine tool
+
+Usage:
+  asx-delete [options] FILE_OR_DIR...
+  asx-delete --empty [options] DIR...
+
+Options:
+  -r, --recursive               allow directories to be quarantined
+  -n, --dry-run, -dry-run        show what would happen; do not move
+  -q="/path/to/Deletion"         quarantine root folder
+  --quarantine="/path/to/Deletion"
+  --empty                       quarantine zero-byte files found under directory
+  -h, --help                    show help
+
+Default:
+  Moves targets into ~/Deletion/YYYY-MM-DD_HHMMSS_asx-delete/
+  Writes asx-delete_manifest.tsv.
+  Does NOT permanently delete.
+
+Examples:
+  asx-delete -dry-run file.pdf
+  asx-delete file.pdf
+  asx-delete -r old_folder
+  asx-delete -q="$HOME/Documents/AI_Data/Deletion" file.pdf
+  asx-delete --empty ~/Documents/AI_DATA
+USAGE
+}
+
+DRY_RUN=0
+RECURSIVE=0
+EMPTY_MODE=0
+QROOT="$HOME/Deletion"
+TARGETS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -r|--recursive) RECURSIVE=1; shift ;;
+    -n|--dry-run|-dry-run) DRY_RUN=1; shift ;;
+    --empty) EMPTY_MODE=1; shift ;;
+    -q=*) QROOT="${1#-q=}"; shift ;;
+    --quarantine=*) QROOT="${1#--quarantine=}"; shift ;;
+    -q|--quarantine)
+      shift
+      [[ $# -gt 0 ]] || { echo "ERROR: -q requires a path" >&2; exit 1; }
+      QROOT="$1"
+      shift
+      ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift ;;
+    -*) echo "ERROR: Unknown option: $1" >&2; usage; exit 1 ;;
+    *) TARGETS+=("$1"); shift ;;
+  esac
+done
+
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+STAMP="$(date +%Y-%m-%d_%H%M%S)"
+QBASE="$QROOT/${STAMP}_asx-delete"
+MANIFEST="$QBASE/asx-delete_manifest.tsv"
+
+is_forbidden_target() {
+  local p="$1"
+  case "$p" in
+    /|/home|"$HOME"|/mnt|/media|/usr|/etc|/bin|/sbin|/lib|/lib64|/var|/tmp)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+unique_dest() {
+  local dest="$1"
+  if [[ ! -e "$dest" ]]; then
+    printf '%s\n' "$dest"
+    return
+  fi
+
+  local base ext try n
+  base="${dest%.*}"
+  ext=""
+  [[ "$dest" == *.* ]] && ext=".${dest##*.}"
+  n=1
+
+  while true; do
+    try="${base}__${n}${ext}"
+    [[ ! -e "$try" ]] && { printf '%s\n' "$try"; return; }
+    n=$((n+1))
+  done
+}
+
+size_of() {
+  local p="$1"
+  if [[ -f "$p" || -L "$p" ]]; then
+    stat -c '%s' -- "$p" 2>/dev/null || printf '0'
+  elif [[ -d "$p" ]]; then
+    du -sb -- "$p" 2>/dev/null | awk '{print $1}'
+  else
+    printf '0'
+  fi
+}
+
+move_one() {
+  local src="$1" rp rel dest bytes
+
+  if [[ ! -e "$src" && ! -L "$src" ]]; then
+    echo "SKIP missing: $src" >&2
+    return
+  fi
+
+  rp="$(realpath -m -s -- "$src")"
+
+  if is_forbidden_target "$rp"; then
+    echo "REFUSE protected root target: $rp" >&2
+    return
+  fi
+
+  if [[ -d "$rp" && $RECURSIVE -ne 1 ]]; then
+    echo "REFUSE directory without -r: $rp" >&2
+    return
+  fi
+
+  rel="${rp#/}"
+  dest="$(unique_dest "$QBASE/$rel")"
+  bytes="$(size_of "$rp")"
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf 'DRY-RUN\t%s\t->\t%s\t%s bytes\n' "$rp" "$dest" "$bytes"
+    return
+  fi
+
+  mkdir -p -- "$(dirname -- "$dest")"
+  mv -- "$rp" "$dest"
+  printf '%s\t%s\t%s\t%s\n' "$(date -Is)" "$rp" "$dest" "$bytes" >> "$MANIFEST"
+  printf 'MOVED\t%s\t->\t%s\n' "$rp" "$dest"
+}
+
+if [[ $DRY_RUN -ne 1 ]]; then
+  mkdir -p -- "$QBASE"
+  printf 'timestamp\toriginal_path\tquarantine_path\tbytes\n' > "$MANIFEST"
+fi
+
+COUNT=0
+
+if [[ $EMPTY_MODE -eq 1 ]]; then
+  for dir in "${TARGETS[@]}"; do
+    [[ -d "$dir" ]] || { echo "SKIP not a directory for --empty: $dir" >&2; continue; }
+
+    while IFS= read -r -d '' f; do
+      move_one "$f"
+      COUNT=$((COUNT+1))
+    done < <(find "$dir" -type f -empty -print0 2>/dev/null)
+  done
+else
+  for t in "${TARGETS[@]}"; do
+    move_one "$t"
+    COUNT=$((COUNT+1))
+  done
+fi
+
+if [[ $DRY_RUN -eq 1 ]]; then
+  echo "Dry-run complete. No files moved."
+else
+  echo "asx-delete complete. Quarantine: $QBASE"
+  echo "Manifest: $MANIFEST"
+fi

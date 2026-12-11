@@ -1,7 +1,7 @@
 # ASX Seek
 
-`fseek` is described in the ChatGPT records as a simplified search interface that helps users apply focused file-search criteria without composing complex native commands.
+`asx-seek` provides filename and content search, filters by extension/type/depth, and a `-dupes` mode that reports duplicate files through the `fdupes` backend. Its duplicate-report mode does not delete files.
 
 ## Source status
 
-No complete standalone source was present in the reviewed ChatGPT folder.
+The recovered Bash script is from `chatgpt-fseek.txt`. Use `./asx-seek --help` for its recorded options. The script has only had a shell syntax check; search behavior was not exercised.

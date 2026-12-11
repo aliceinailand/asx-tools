@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+import argparse
+import collections
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SKIP_DIRS = {
+    ".git", "__pycache__", ".venv", "venv", "node_modules",
+    "asx-index-sub", "asx-dindex-sub", "asx-dtree-sub",
+    "asx-merge-sub", "asx-comp-sub", "asx-split-sub", "asx-chunk-sub", "asx-parts-sub",
+    "asx-dedupe-sub", "asx-azm-sub", "asx-ocr-sub", "asx-visual-sub",
+}
+
+TEXT_EXTS = {
+    ".txt", ".md", ".py", ".sh", ".bash", ".zsh", ".js", ".jsx", ".ts", ".tsx",
+    ".html", ".htm", ".css", ".json", ".jsonl", ".yml", ".yaml", ".toml",
+    ".ini", ".cfg", ".csv", ".log", ".xml", ".sql", ".rst"
+}
+
+DOC_EXTS = {".pdf", ".docx"} | TEXT_EXTS
+
+STOP = {
+    "the","and","for","that","this","with","from","have","were","been","they",
+    "their","there","would","could","should","about","into","upon","also","only",
+    "than","then","them","these","those","your","what","when","where","which",
+    "will","shall","does","did","done","such","more","most","page","file",
+    "document","because","between","before","after","being","using","used","very",
+    "just","chatgpt","said","user","assistant","https","http","copy","text"
+}
+
+ROLE_TERMS = {
+    "ai framework": [
+        "alice","scorpion","penta","aaif","aszm","sv65h","hakiri","grok","claude",
+        "copilot","gemini","ouroboros","eli","fractal","gate","governance",
+        "manifesto","constitution","hallucination","alignment","amn","dspe","zfpra"
+    ],
+    "legal record": [
+        "court","case","plaintiff","defendant","motion","complaint","affidavit",
+        "notice","hearing","statute","ordinance","rule","evidence","record","docket",
+        "lien","foreclosure","tort","ipra","warrant","property","service","judge",
+        "attorney","counsel","due process"
+    ],
+    "math framework": [
+        "formula","theorem","proof","coefficient","index","calculus","equation",
+        "probability","weighted","weights","score","threshold","recursion","vector",
+        "matrix","sigma","fractal","fibonacci","mandelbrot","eli","dcp","ici","dfdr",
+        "gcai","eic"
+    ],
+    "audit ledger": [
+        "audit","ledger","hash","sha256","signature","signed","bundle","params_hash",
+        "rng_seed","canonical","verification","verified","jsonl","ml-dsa","dilithium"
+    ],
+    "research report": [
+        "executive summary","analysis","findings","recommendation","white paper",
+        "sources","references","methodology","conclusion","abstract","introduction"
+    ],
+    "chat log": [
+        "you said","chatgpt said","claude said","grok said","gemini said","copilot said",
+        "user prompt","assistant","thought for","searchctrl","new chat","document"
+    ],
+}
+
+def clean_arg(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+        s = s[1:-1]
+    if s.startswith("file://"):
+        from urllib.parse import urlparse, unquote
+        s = unquote(urlparse(s).path)
+    return os.path.expanduser(s)
+
+def human(n):
+    n = int(n)
+    units = ["B","KB","MB","GB","TB"]
+    x = float(n)
+    for u in units:
+        if x < 1024 or u == units[-1]:
+            return f"{x:.1f}{u}" if u != "B" else f"{n}B"
+        x /= 1024
+
+def sha12(path):
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()[:12]
+    except Exception:
+        return "-"
+
+def mime_type(path):
+    if shutil.which("file"):
+        try:
+            r = subprocess.run(
+                ["file","-b","--mime-type",str(path)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except Exception:
+            pass
+    return "unknown"
+
+def pdf_pages(path):
+    if not shutil.which("pdfinfo"):
+        return "-"
+    try:
+        r = subprocess.run(
+            ["pdfinfo", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
+        return m.group(1) if m else "-"
+    except Exception:
+        return "-"
+
+def extract_pdf_text(path, max_chars):
+    if not shutil.which("pdftotext"):
+        return ""
+    try:
+        r = subprocess.run(
+            ["pdftotext","-layout","-enc","UTF-8",str(path),"-"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            errors="replace",
+        )
+        if r.returncode == 0:
+            return r.stdout[:max_chars]
+    except Exception:
+        return ""
+    return ""
+
+def extract_docx_text(path, max_chars):
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml")
+        root = ET.fromstring(xml)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        paras = []
+        for p in root.findall(".//w:p", ns):
+            txt = "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+            if txt:
+                paras.append(txt)
+        return "\n".join(paras)[:max_chars]
+    except Exception:
+        return ""
+
+def read_text_file(path, max_chars):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:max_chars]
+    except Exception:
+        try:
+            return path.read_text(errors="replace")[:max_chars]
+        except Exception:
+            return ""
+
+def extract_text(path, max_chars):
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        return extract_pdf_text(path, max_chars)
+    if ext == ".docx":
+        return extract_docx_text(path, max_chars)
+    if ext in TEXT_EXTS:
+        return read_text_file(path, max_chars)
+    return ""
+
+def count_terms(text_l, terms):
+    total = 0
+    hits = []
+    for t in terms:
+        if " " in t:
+            c = text_l.count(t)
+        else:
+            c = len(re.findall(r"\b" + re.escape(t) + r"\b", text_l))
+        if c:
+            total += c
+            hits.append(f"{t}={c}")
+    return total, hits[:5]
+
+def top_topics(text, limit=8):
+    words = re.findall(r"\b[A-Za-z][A-Za-z0-9_-]{3,}\b", text.lower())
+    c = collections.Counter(w for w in words if w not in STOP and not w.isdigit())
+    return [w for w, _ in c.most_common(limit)]
+
+def anchors_for(path, text, ext, limit=5):
+    out = []
+    lines = text.splitlines()
+
+    if ext == ".py":
+        for i, line in enumerate(lines, 1):
+            m = re.match(r"\s*(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", line)
+            if m:
+                out.append(f"L{i}: {m.group(1)} {m.group(2)}")
+            if len(out) >= limit:
+                return out
+
+    if ext in {".json", ".jsonl"}:
+        try:
+            obj = json.loads(text.splitlines()[0] if ext == ".jsonl" and text.strip().startswith("{") else text)
+            if isinstance(obj, dict):
+                return [f"key: {k}" for k in list(obj.keys())[:limit]]
+        except Exception:
+            pass
+
+    for i, line in enumerate(lines, 1):
+        s = " ".join(line.strip().split())
+        if not s or len(s) > 160:
+            continue
+        if (
+            re.match(r"^#{1,6}\s+", s)
+            or re.match(r"^(\d+(\.\d+)*|[IVXLCM]+)[\).]?\s+[A-Z]", s, re.I)
+            or (s.isupper() and len(s) >= 8 and any(ch.isalpha() for ch in s))
+        ):
+            out.append(f"L{i}: {s[:120]}")
+        if len(out) >= limit:
+            break
+
+    return out
+
+def code_evidence(path, text):
+    ext = path.suffix.lower()
+    funcs = re.findall(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M)
+    classes = re.findall(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M)
+    imports = re.findall(r"^\s*(?:import|from)\s+([A-Za-z0-9_\.]+)", text, re.M)
+
+    score = 0
+    ev = []
+
+    if ext in {".py",".js",".jsx",".ts",".tsx",".sh",".bash",".zsh"}:
+        score += 25
+        ev.append(f"ext={ext}")
+
+    if funcs:
+        score += min(30, len(funcs) * 5)
+        ev.append(f"functions={len(funcs)}")
+
+    if classes:
+        score += min(25, len(classes) * 8)
+        ev.append(f"classes={len(classes)}")
+
+    if imports:
+        score += min(20, len(imports) * 3)
+        ev.append(f"imports={','.join(imports[:4])}")
+
+    return score, ev
+
+def config_evidence(path, text):
+    ext = path.suffix.lower()
+    score = 0
+    ev = []
+    key_lines = re.findall(r"^\s*[A-Za-z_][A-Za-z0-9_.-]*\s*[:=]", text, re.M)
+
+    if ext in {".yml",".yaml",".toml",".ini",".cfg",".env"}:
+        score += 35
+        ev.append(f"ext={ext}")
+
+    if "config" in str(path).lower() or "configs" in str(path).lower():
+        score += 20
+        ev.append("path=config")
+
+    if key_lines:
+        score += min(35, len(key_lines) * 3)
+        ev.append(f"keys={len(key_lines)}")
+
+    return score, ev
+
+def classify(path, text, mime):
+    ext = path.suffix.lower()
+    text_l = text.lower()
+    scores = collections.defaultdict(int)
+    evidence = collections.defaultdict(list)
+
+    if ext in {".png",".jpg",".jpeg",".webp",".gif",".bmp",".tif",".tiff"}:
+        scores["image / visual asset"] += 70
+        evidence["image / visual asset"].append(f"ext={ext}")
+
+    cscore, cev = code_evidence(path, text)
+    if cscore:
+        scores["source code"] += cscore
+        evidence["source code"].extend(cev)
+
+    kscore, kev = config_evidence(path, text)
+    if kscore:
+        scores["configuration"] += kscore
+        evidence["configuration"].extend(kev)
+
+    if ext in {".json",".jsonl"}:
+        scores["audit ledger"] += 20
+        evidence["audit ledger"].append(f"ext={ext}")
+
+    for role, terms in ROLE_TERMS.items():
+        total, hits = count_terms(text_l, terms)
+        if total:
+            scores[role] += min(80, total)
+            evidence[role].append(f"terms={','.join(hits)}")
+
+    formula_hits = len(re.findall(r"[∀Σ∑πφ]|[A-Za-z_][A-Za-z0-9_]*\s*=", text))
+    if formula_hits:
+        scores["math framework"] += min(60, formula_hits)
+        evidence["math framework"].append(f"formulas={formula_hits}")
+
+    if path.name.lower().startswith("readme") or re.search(r"(^|\n)\s*#+\s+", text):
+        scores["project documentation"] += 35
+        evidence["project documentation"].append("readme/headings")
+
+    if not text.strip() and ext in DOC_EXTS:
+        scores["unreadable / extraction failed"] += 90
+        evidence["unreadable / extraction failed"].append("no extracted text")
+
+    if not scores:
+        return "UNKNOWN", ["insufficient supported signals"], 0
+
+    ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_role, best_score = ordered[0]
+
+    if len(ordered) > 1 and ordered[1][1] >= max(45, int(best_score * 0.85)):
+        second = ordered[1][0]
+        if second != "document" and best_role != "unreadable / extraction failed":
+            return (
+                f"{best_role} / {second}",
+                evidence[best_role][:3] + evidence[second][:2],
+                min(100, best_score),
+            )
+
+    return best_role, evidence[best_role][:5], min(100, best_score)
+
+def map_score(score, text):
+    if score >= 75:
+        return f"HIGH ({score})"
+    if score >= 50:
+        return f"MEDIUM ({score})"
+    if score >= 25:
+        return f"LOW ({score})"
+    if text.strip():
+        return f"LOW ({score})"
+    return "NONE (0)"
+
+def summarize(role, topics, anchors, path, text):
+    topic_s = ", ".join(topics[:6]) if topics else "no dominant topics"
+    anchor_s = "; ".join(anchors[:2]) if anchors else "no strong anchors"
+
+    if role.startswith("source code"):
+        return f"Implements code related to {topic_s}; anchors: {anchor_s}."
+
+    if role.startswith("configuration"):
+        return f"Defines runtime/configuration settings; topics: {topic_s}; anchors: {anchor_s}."
+
+    if "legal record" in role:
+        return f"Contains legal/procedural record material centered on {topic_s}; anchors: {anchor_s}."
+
+    if "math framework" in role:
+        return f"Contains formulas or scoring logic centered on {topic_s}; anchors: {anchor_s}."
+
+    if "ai framework" in role:
+        return f"Contains AI governance/framework material centered on {topic_s}; anchors: {anchor_s}."
+
+    if "chat log" in role:
+        return f"Conversation transcript covering {topic_s}; anchors: {anchor_s}."
+
+    if "audit ledger" in role:
+        return f"Audit/ledger-style record with hash/signature/verification signals; topics: {topic_s}."
+
+    if role.startswith("unreadable"):
+        return "Supported extension but no readable text was extracted with available tools."
+
+    if role.startswith("image"):
+        return "Visual/image asset; text analysis requires OCR or image review."
+
+    return f"Readable file with dominant topics {topic_s}; anchors: {anchor_s}."
+
+def analyze_file(path, max_chars):
+    ext = path.suffix.lower() or "[none]"
+    mime = mime_type(path)
+    size = path.stat().st_size if path.exists() else 0
+    text = extract_text(path, max_chars)
+    role, ev, score = classify(path, text, mime)
+    topics = top_topics(text)
+    anchors = anchors_for(path, text, ext)
+    summary = summarize(role, topics, anchors, path, text)
+    pages = pdf_pages(path) if ext == ".pdf" else "-"
+
+    return {
+        "path": path,
+        "ext": ext,
+        "mime": mime,
+        "size": size,
+        "sha": sha12(path),
+        "pages": pages,
+        "role": role,
+        "evidence": ev,
+        "score": score,
+        "score_label": map_score(score, text),
+        "topics": topics,
+        "anchors": anchors,
+        "summary": summary,
+        "text_chars": len(text),
+    }
+
+def collect(root, recursive):
+    if root.is_file():
+        return [root]
+
+    files = []
+
+    if recursive:
+        for p in root.rglob("*"):
+            if p.is_file() and not any(part in SKIP_DIRS for part in p.parts):
+                files.append(p)
+    else:
+        files = [p for p in root.iterdir() if p.is_file()]
+
+    return sorted(files, key=lambda p: str(p).lower())
+
+def render_tree(root, analyses, recursive):
+    lines = ["TREE MAP", "--------", "."]
+
+    def children(d):
+        try:
+            items = [p for p in d.iterdir() if p.name not in SKIP_DIRS]
+        except Exception:
+            return []
+
+        if not recursive:
+            items = [p for p in items if p.parent == root]
+
+        return sorted(items, key=lambda p: (not p.is_dir(), p.name.lower()))
+
+    def walk(d, prefix=""):
+        items = children(d)
+
+        for idx, p in enumerate(items):
+            last = idx == len(items) - 1
+            conn = "└── " if last else "├── "
+            lines.append(prefix + conn + p.name)
+            child_prefix = prefix + ("    " if last else "│   ")
+
+            if p.is_dir() and recursive:
+                walk(p, child_prefix)
+
+            elif p.is_file() and p in analyses:
+                a = analyses[p]
+                card = [
+                    f"type: {a['ext']} | {a['mime']} | {human(a['size'])}",
+                    f"role: {a['role']}",
+                    f"evidence: {'; '.join(a['evidence'])}",
+                    f"map score: {a['score_label']}",
+                    f"topics: {', '.join(a['topics'][:8]) if a['topics'] else '-'}",
+                    f"summary: {a['summary']}",
+                ]
+
+                if a["pages"] != "-":
+                    card.insert(1, f"pages: {a['pages']}")
+
+                for j, c in enumerate(card):
+                    c_last = j == len(card) - 1
+                    lines.append(child_prefix + ("└── " if c_last else "├── ") + c)
+
+    if root.is_dir():
+        walk(root)
+    else:
+        a = analyses[root]
+        lines.append(f"└── {root.name}")
+        lines.append(f"    ├── role: {a['role']}")
+        lines.append(f"    └── summary: {a['summary']}")
+
+    return lines
+
+def build_report(root, recursive, max_chars, max_files):
+    files = collect(root, recursive)
+
+    if max_files and len(files) > max_files:
+        files = files[:max_files]
+
+    analyses = {}
+
+    for f in files:
+        try:
+            analyses[f] = analyze_file(f, max_chars)
+        except Exception as e:
+            analyses[f] = {
+                "path": f,
+                "ext": f.suffix.lower() or "[none]",
+                "mime": "error",
+                "size": f.stat().st_size if f.exists() else 0,
+                "sha": "-",
+                "pages": "-",
+                "role": "ERROR",
+                "evidence": [str(e)[:120]],
+                "score": 0,
+                "score_label": "NONE (0)",
+                "topics": [],
+                "anchors": [],
+                "summary": "Analysis failed for this file.",
+                "text_chars": 0,
+            }
+
+    role_counts = collections.Counter(a["role"] for a in analyses.values())
+
+    all_topics = []
+    for a in analyses.values():
+        all_topics.extend(a["topics"])
+
+    topic_counts = collections.Counter(all_topics)
+    high = sorted(analyses.values(), key=lambda a: a["score"], reverse=True)[:12]
+
+    if root.is_dir() and recursive:
+        folder_count = sum(
+            1 for p in root.rglob("*")
+            if p.is_dir() and not any(part in SKIP_DIRS for part in p.parts)
+        )
+    elif root.is_dir():
+        folder_count = sum(1 for p in root.iterdir() if p.is_dir())
+    else:
+        folder_count = 0
+
+    out = [
+        "ASX DTREE DIRECTORY MAP",
+        "====================",
+        "",
+        f"Root:          {root}",
+        f"Generated:     {_dt.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"Recursive:     {'yes' if recursive else 'no'}",
+        f"Files mapped:   {len(analyses)}",
+        f"Folders seen:   {folder_count}",
+        "",
+        "AI SESSION MAP",
+        "--------------",
+        "Use this report before opening the full corpus. It gives role, evidence, score, topics, and anchors per file.",
+        "",
+        "Role counts:",
+    ]
+
+    if role_counts:
+        for role, n in role_counts.most_common():
+            out.append(f"  {n:4}  {role}")
+    else:
+        out.append("  none")
+
+    out += ["", "Top directory topics:"]
+
+    if topic_counts:
+        out.append("  " + ", ".join(t for t, _ in topic_counts.most_common(20)))
+    else:
+        out.append("  none")
+
+    out += ["", "Best starting points:"]
+
+    if high:
+        for a in high:
+            rel = a["path"].relative_to(root) if root.is_dir() else a["path"].name
+            out.append(f"  - {rel} | {a['role']} | {a['score_label']}")
+    else:
+        out.append("  none")
+
+    out += ["", *render_tree(root, analyses, recursive)]
+
+    return "\n".join(out) + "\n"
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="asx-dtree = tree-shaped directory map with mini asx-index cards"
+    )
+
+    ap.add_argument("-r", "--recursive", action="store_true", help="map subdirectories")
+    ap.add_argument("--max-chars", type=int, default=800000, help="max extracted characters per file")
+    ap.add_argument("--max-files", type=int, default=0, help="optional cap for huge trees")
+    ap.add_argument("paths", nargs="*", default=["."], help="directory or file paths")
+
+    args = ap.parse_args()
+
+    for raw in args.paths:
+        root = Path(clean_arg(raw)).resolve()
+
+        if not root.exists():
+            print(f"SKIP missing path: {root}", file=sys.stderr)
+            continue
+
+        report = build_report(root, args.recursive, args.max_chars, args.max_files)
+
+        if root.is_dir():
+            out = root / f"{root.name}-asx-dtree.txt"
+        else:
+            out = root.parent / "asx-dtree-file-map.txt"
+
+        out.write_text(report, encoding="utf-8", errors="replace")
+        print(f"DONE: {out}")
+
+if __name__ == "__main__":
+    main()

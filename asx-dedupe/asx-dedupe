@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+asx-dedupe - duplicate file manager
+
+Usage:
+  asx-dedupe [options] PATH...
+  asx-dedupe -names PATH...
+
+Default:
+  Report duplicate file CONTENT only. No delete.
+
+Options:
+  -names                         report duplicate/same filenames only; no action
+  -q="/path/to/Deletion"          quarantine duplicate copies; preserves first file
+  --quarantine="/path/to/Deletion"
+  -permaremove                   permanently remove duplicate copies; preserves first file
+  --dry-run, -dry-run, -n         show what would happen; do not move/remove
+  --all                          include hidden files
+  -summary                       summary report only
+  -o                             save report/log to asx-dedupe-sub/
+  -v                             verbose
+  -h, --help                     show help
+
+Examples:
+  asx-dedupe $HOME/Documents
+  asx-dedupe -names $HOME/Documents
+  asx-dedupe --dry-run -q="$HOME/Documents/AI_Data/Deletion" $HOME/Documents
+  asx-dedupe -q="$HOME/Documents/AI_Data/Deletion" $HOME/Documents
+  asx-dedupe --dry-run -permaremove $HOME/Documents
+  asx-dedupe -permaremove $HOME/Documents
+USAGE
+}
+
+DRY_RUN=0
+INCLUDE_ALL=0
+NAMES=0
+SUMMARY=0
+OUT=0
+VERBOSE=0
+ACTION="report"
+QROOT=""
+TARGETS=()
+
+timestamp() { date +%Y-%m-%d_%H%M%S; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -names|--names) NAMES=1; shift ;;
+    -summary|--summary) SUMMARY=1; shift ;;
+    --all) INCLUDE_ALL=1; shift ;;
+    -o) OUT=1; shift ;;
+    -v) VERBOSE=1; shift ;;
+    --dry-run|-dry-run|-n) DRY_RUN=1; shift ;;
+    -permaremove|--permaremove)
+      ACTION="permaremove"
+      shift
+      ;;
+    -q=*)
+      ACTION="quarantine"
+      QROOT="${1#-q=}"
+      shift
+      ;;
+    --quarantine=*)
+      ACTION="quarantine"
+      QROOT="${1#--quarantine=}"
+      shift
+      ;;
+    -q|--quarantine)
+      ACTION="quarantine"
+      shift
+      [[ $# -gt 0 ]] || { echo "ERROR: -q requires a path" >&2; exit 1; }
+      QROOT="$1"
+      shift
+      ;;
+    -*)
+      echo "ERROR: Unknown option: $1" >&2
+      usage
+      exit 1
+      ;;
+    *)
+      TARGETS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+  usage
+  exit 1
+fi
+
+for t in "${TARGETS[@]}"; do
+  [[ -e "$t" ]] || { echo "ERROR: path not found: $t" >&2; exit 1; }
+done
+
+if [[ $NAMES -eq 1 && "$ACTION" != "report" ]]; then
+  echo "REFUSE: -names is a filename-collision report only. It does not prove content duplication." >&2
+  echo "Use content mode without -names for quarantine or -permaremove." >&2
+  exit 1
+fi
+
+if [[ "$ACTION" == "quarantine" && -z "$QROOT" ]]; then
+  QROOT="$HOME/Deletion"
+fi
+
+LOGDIR="asx-dedupe-sub"
+LOGFILE=""
+if [[ $OUT -eq 1 || "$ACTION" != "report" ]]; then
+  mkdir -p "$LOGDIR"
+  LOGFILE="$LOGDIR/fdedupe_$(timestamp).log"
+fi
+
+logline() {
+  echo "$*"
+  [[ -n "$LOGFILE" ]] && echo "$*" >> "$LOGFILE"
+}
+
+is_forbidden_target() {
+  local p="$1"
+  case "$p" in
+    /|/home|"$HOME"|/mnt|/media|/usr|/etc|/bin|/sbin|/lib|/lib64|/var|/tmp)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+unique_dest() {
+  local dest="$1"
+  if [[ ! -e "$dest" ]]; then
+    printf '%s\n' "$dest"
+    return
+  fi
+
+  local base ext try n
+  base="${dest%.*}"
+  ext=""
+  [[ "$dest" == *.* ]] && ext=".${dest##*.}"
+  n=1
+
+  while true; do
+    try="${base}__${n}${ext}"
+    [[ ! -e "$try" ]] && { printf '%s\n' "$try"; return; }
+    n=$((n+1))
+  done
+}
+
+size_of() {
+  stat -c '%s' -- "$1" 2>/dev/null || printf '0'
+}
+
+report_names() {
+  TMP="$(mktemp)"
+  trap 'rm -f "$TMP"' EXIT
+
+  for root in "${TARGETS[@]}"; do
+    find "$root" -type f -print0 2>/dev/null | while IFS= read -r -d '' f; do
+      b="$(basename -- "$f" | tr '[:upper:]' '[:lower:]')"
+      printf '%s\t%s\n' "$b" "$f"
+    done
+  done | sort > "$TMP"
+
+  awk -F '\t' '
+    BEGIN { last=""; count=0; block="" }
+    {
+      if ($1 != last && count > 1) {
+        print "NAME DUPLICATE GROUP: " last
+        printf "%s", block
+        print ""
+      }
+      if ($1 != last) {
+        last=$1
+        count=1
+        block="  " $2 "\n"
+      } else {
+        count++
+        block=block "  " $2 "\n"
+      }
+    }
+    END {
+      if (count > 1) {
+        print "NAME DUPLICATE GROUP: " last
+        printf "%s", block
+        print ""
+      }
+    }
+  ' "$TMP"
+}
+
+run_fdupes_report() {
+  command -v fdupes >/dev/null 2>&1 || {
+    echo "ERROR: fdupes is not installed. Run: sudo apt install fdupes" >&2
+    exit 1
+  }
+
+  CMD=(fdupes -r -n)
+  [[ $INCLUDE_ALL -eq 0 ]] && CMD+=(-A)
+
+  if [[ $SUMMARY -eq 1 ]]; then
+    CMD+=(-m)
+  else
+    CMD+=(-S)
+  fi
+
+  if [[ $VERBOSE -eq 1 ]]; then
+    logline "asx-dedupe report"
+    logline "Backend: ${CMD[*]} ${TARGETS[*]}"
+    logline "Action: report only"
+    logline ""
+  fi
+
+  "${CMD[@]}" "${TARGETS[@]}" || true
+}
+
+process_action() {
+  command -v fdupes >/dev/null 2>&1 || {
+    echo "ERROR: fdupes is not installed. Run: sudo apt install fdupes" >&2
+    exit 1
+  }
+
+  CMD=(fdupes -r -n -o name)
+  [[ $INCLUDE_ALL -eq 0 ]] && CMD+=(-A)
+
+  TMP="$(mktemp)"
+  trap 'rm -f "$TMP"' EXIT
+
+  "${CMD[@]}" "${TARGETS[@]}" > "$TMP" || true
+
+  if [[ ! -s "$TMP" ]]; then
+    logline "No duplicates found."
+    return
+  fi
+
+  QBASE=""
+  if [[ "$ACTION" == "quarantine" ]]; then
+    QBASE="$QROOT/$(timestamp)_fdedupe"
+    if [[ $DRY_RUN -eq 0 ]]; then
+      mkdir -p "$QBASE"
+    fi
+  fi
+
+  logline "asx-dedupe action log"
+  logline "Action: $ACTION"
+  logline "Dry-run: $DRY_RUN"
+  [[ -n "$QBASE" ]] && logline "Quarantine: $QBASE"
+  logline "Preserve rule: first file in each fdupes duplicate group"
+  logline ""
+
+  group_index=0
+  kept=""
+  remove_count=0
+  group=()
+
+  flush_group() {
+    local len="${#group[@]}"
+    [[ "$len" -lt 2 ]] && { group=(); return; }
+
+    group_index=$((group_index+1))
+    kept="${group[0]}"
+    logline "GROUP $group_index"
+    logline "KEEP: $kept"
+
+    local i src rp rel dest bytes
+    for ((i=1; i<len; i++)); do
+      src="${group[$i]}"
+      [[ -e "$src" ]] || { logline "SKIP missing: $src"; continue; }
+
+      rp="$(realpath -m -s -- "$src")"
+
+      if is_forbidden_target "$rp"; then
+        logline "REFUSE protected target: $rp"
+        continue
+      fi
+
+      bytes="$(size_of "$rp")"
+
+      if [[ "$ACTION" == "permaremove" ]]; then
+        if [[ $DRY_RUN -eq 1 ]]; then
+          logline "DRY-RUN REMOVE: $rp [$bytes bytes]"
+        else
+          rm -f -- "$rp"
+          logline "REMOVED: $rp [$bytes bytes]"
+        fi
+        remove_count=$((remove_count+1))
+      elif [[ "$ACTION" == "quarantine" ]]; then
+        rel="${rp#/}"
+        dest="$(unique_dest "$QBASE/$rel")"
+
+        if [[ $DRY_RUN -eq 1 ]]; then
+          logline "DRY-RUN QUARANTINE: $rp -> $dest [$bytes bytes]"
+        else
+          mkdir -p -- "$(dirname -- "$dest")"
+          mv -- "$rp" "$dest"
+          logline "QUARANTINED: $rp -> $dest [$bytes bytes]"
+        fi
+        remove_count=$((remove_count+1))
+      fi
+    done
+
+    logline ""
+    group=()
+  }
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ -z "$line" ]]; then
+      flush_group
+    else
+      group+=("$line")
+    fi
+  done < "$TMP"
+
+  flush_group
+
+  logline "Complete."
+  logline "Duplicate copies targeted: $remove_count"
+  [[ -n "$LOGFILE" ]] && echo "Log: $LOGFILE"
+}
+
+if [[ $NAMES -eq 1 ]]; then
+  if [[ $OUT -eq 1 ]]; then
+    mkdir -p "$LOGDIR"
+    OUTFILE="$LOGDIR/fdedupe_names_$(timestamp).txt"
+    report_names | tee "$OUTFILE"
+    echo "Saved: $OUTFILE"
+  else
+    report_names
+  fi
+  exit 0
+fi
+
+if [[ "$ACTION" == "report" ]]; then
+  if [[ $OUT -eq 1 ]]; then
+    mkdir -p "$LOGDIR"
+    OUTFILE="$LOGDIR/fdedupe_report_$(timestamp).txt"
+    run_fdupes_report | tee "$OUTFILE"
+    echo "Saved: $OUTFILE"
+  else
+    run_fdupes_report
+  fi
+else
+  process_action
+fi

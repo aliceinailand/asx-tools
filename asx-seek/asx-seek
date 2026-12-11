@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+asx-seek - simple file search wrapper
+
+Usage:
+  asx-seek [options] PATTERN [PATH]
+  asx-seek [options] PATH PATTERN
+  asx-seek -text="phrase" [PATH]
+  asx-seek -dupes [PATH]
+
+Options:
+  -dupes              show duplicate files using fdupes; report only, no delete
+  -summary            with -dupes, show fdupes summary
+  -ext=pdf,txt,docx   only match extensions
+  -type=file|dir|any  restrict result type; default: any
+  -text="phrase"      search inside files for fixed text
+  -max=N              maximum directory depth
+  --all               include hidden/noisy folders
+  -o                  save results to asx-seek-sub/fseek_TIMESTAMP.txt
+  -v                  verbose summary
+  -h, --help          show help
+
+Examples:
+  asx-seek rocket ~/Documents
+  asx-seek ~/GDrive invoice -ext=pdf,docx -o
+  asx-seek -text="Rocket Mortgage" ~/Documents/AI_DATA -ext=pdf,txt
+  asx-seek -dupes $HOME/Documents
+  asx-seek -dupes $HOME/Documents -o
+USAGE
+}
+
+OUT=0
+VERBOSE=0
+INCLUDE_ALL=0
+DUPES=0
+SUMMARY=0
+TYPE="any"
+EXTS=""
+TEXT=""
+MAXDEPTH=""
+POSITIONAL=()
+
+for arg in "$@"; do
+  case "$arg" in
+    -dupes|--dupes) DUPES=1 ;;
+    -summary|--summary) SUMMARY=1 ;;
+    -o) OUT=1 ;;
+    -v) VERBOSE=1 ;;
+    --all) INCLUDE_ALL=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -ext=*) EXTS="${arg#-ext=}" ;;
+    -type=*) TYPE="${arg#-type=}" ;;
+    -text=*) TEXT="${arg#-text=}" ;;
+    -max=*) MAXDEPTH="${arg#-max=}" ;;
+    -*) echo "ERROR: Unknown option: $arg" >&2; usage; exit 1 ;;
+    *) POSITIONAL+=("$arg") ;;
+  esac
+done
+
+timestamp() { date +%Y-%m-%d_%H%M%S; }
+
+save_or_print() {
+  local tmp="$1"
+  if [[ $OUT -eq 1 ]]; then
+    mkdir -p asx-seek-sub
+    local outfile="asx-seek-sub/fseek_$(timestamp).txt"
+    cp "$tmp" "$outfile"
+    cat "$tmp"
+    echo "Saved: $outfile"
+  else
+    cat "$tmp"
+  fi
+}
+
+if [[ $DUPES -eq 1 ]]; then
+  command -v fdupes >/dev/null 2>&1 || {
+    echo "ERROR: fdupes is not installed. Run: sudo apt install fdupes" >&2
+    exit 1
+  }
+
+  ROOT="${POSITIONAL[0]:-.}"
+  [[ -e "$ROOT" ]] || { echo "ERROR: path not found: $ROOT" >&2; exit 1; }
+
+  TMP="$(mktemp)"
+  trap 'rm -f "$TMP"' EXIT
+
+  CMD=(fdupes -r -n)
+  [[ $INCLUDE_ALL -eq 0 ]] && CMD+=(-A)
+  [[ $SUMMARY -eq 1 ]] && CMD+=(-m) || CMD+=(-S)
+
+  if [[ $VERBOSE -eq 1 ]]; then
+    {
+      echo "asx-seek duplicate report"
+      echo "Root: $ROOT"
+      echo "Backend: ${CMD[*]} \"$ROOT\""
+      echo "Action: report only; no delete"
+      echo
+    } > "$TMP"
+  fi
+
+  "${CMD[@]}" "$ROOT" >> "$TMP" || true
+
+  if [[ ! -s "$TMP" ]]; then
+    echo "No duplicates found." > "$TMP"
+  fi
+
+  save_or_print "$TMP"
+  exit 0
+fi
+
+ROOT="."
+ROOT_SET=0
+NAME_PARTS=()
+
+for p in "${POSITIONAL[@]}"; do
+  if [[ $ROOT_SET -eq 0 && -e "$p" ]]; then
+    ROOT="$p"
+    ROOT_SET=1
+  else
+    NAME_PARTS+=("$p")
+  fi
+done
+
+PATTERN="${NAME_PARTS[*]:-}"
+
+if [[ -z "$PATTERN" && -z "$TEXT" ]]; then
+  usage
+  exit 1
+fi
+
+case "$TYPE" in
+  any|file|dir) ;;
+  *) echo "ERROR: -type must be file, dir, or any" >&2; exit 1 ;;
+esac
+
+run_find() {
+  local args=()
+  args+=("$ROOT")
+
+  [[ -n "$MAXDEPTH" ]] && args+=(-maxdepth "$MAXDEPTH")
+
+  if [[ $INCLUDE_ALL -eq 0 ]]; then
+    args+=( \( -path '*/.git' -o -path '*/node_modules' -o -path '*/.cache' -o -path '*/.local/share/Trash' -o -path '*/Trash' -o -path '*/Deletion' \) -prune -o )
+  fi
+
+  case "$TYPE" in
+    file) args+=(-type f) ;;
+    dir) args+=(-type d) ;;
+    any) ;;
+  esac
+
+  if [[ -n "$PATTERN" ]]; then
+    args+=(-iname "*$PATTERN*")
+  fi
+
+  if [[ -n "$EXTS" ]]; then
+    IFS=',' read -r -a extarr <<< "$EXTS"
+    args+=( \( )
+    local first=1 ext
+    for ext in "${extarr[@]}"; do
+      ext="${ext#.}"
+      if [[ $first -eq 0 ]]; then args+=(-o); fi
+      args+=(-iname "*.${ext}")
+      first=0
+    done
+    args+=( \) )
+  fi
+
+  args+=(-print0)
+  find "${args[@]}" 2>/dev/null
+}
+
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+
+if [[ $VERBOSE -eq 1 ]]; then
+  {
+    echo "asx-seek search report"
+    echo "Root: $ROOT"
+    echo "Name pattern: ${PATTERN:-<none>}"
+    echo "Text search: ${TEXT:-<none>}"
+    echo "Extensions: ${EXTS:-<any>}"
+    echo "Type: $TYPE"
+    echo
+  } > "$TMP"
+fi
+
+if [[ -n "$TEXT" ]]; then
+  while IFS= read -r -d '' f; do
+    [[ -f "$f" ]] || continue
+    if grep -IlF -- "$TEXT" "$f" >/dev/null 2>&1; then
+      printf '%s\n' "$f" >> "$TMP"
+    fi
+  done < <(run_find)
+else
+  while IFS= read -r -d '' f; do
+    printf '%s\n' "$f" >> "$TMP"
+  done < <(run_find)
+fi
+
+MATCHES="$(grep -cve '^\s*$' "$TMP" || true)"
+cat "$TMP"
+echo "Matches: $MATCHES"
+
+if [[ $OUT -eq 1 ]]; then
+  mkdir -p asx-seek-sub
+  OUTFILE="asx-seek-sub/fseek_$(timestamp).txt"
+  cp "$TMP" "$OUTFILE"
+  printf 'Matches: %s\n' "$MATCHES" >> "$OUTFILE"
+  echo "Saved: $OUTFILE"
+fi

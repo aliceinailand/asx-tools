@@ -4,4 +4,4 @@ The ChatGPT FTools record describes `fread` as a file-reading/retrieval layer, w
 
 ## Source status
 
-No complete standalone source was present in the reviewed ChatGPT folder. The described future duplicate-handling behavior is not represented as implemented here.
+No complete standalone retrieval command was present in the reviewed ChatGPT folder. The folder does contain `asx-read-repo-code-profile.py`, a separate local codebase-mapping helper recovered from a FRead integration transcript. It reports dependency relationships, candidate patterns, and architecture summaries; it does not implement general file retrieval or the described FRead interface. Its Python syntax was checked, but its behavior was not run.
