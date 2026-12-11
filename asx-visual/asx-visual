@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Generate visual-page reports for PDFs and basic dimension reports for images.
+if [ "$#" -eq 0 ]; then
+  echo "Usage: $0 FILE..." >&2
+  exit 1
+fi
+
+for src in "$@"; do
+  cleaned="${src#file://}"
+  cleaned="${cleaned#\"}"
+  cleaned="${cleaned%\"}"
+  cleaned="${cleaned#\'}"
+  cleaned="${cleaned%\'}"
+  if [ ! -f "$cleaned" ]; then
+    echo "SKIP missing path: $cleaned" >&2
+    continue
+  fi
+  dir=$(dirname "$cleaned")
+  base=$(basename "$cleaned")
+  outdir="$dir/asx-visual-sub"
+  mkdir -p "$outdir"
+  report="$outdir/${base}-visual.txt"
+  python3 - "$cleaned" "$report" <<'PY'
+import sys
+import re
+import fitz
+
+src = sys.argv[1]
+out = sys.argv[2]
+
+def count_words(text):
+    return len(re.findall(r"\b\w+\b", text))
+
+with open(out, "w", encoding="utf-8") as f:
+    f.write(f"File: {src}\n")
+    if src.lower().endswith(".pdf"):
+        try:
+            doc = fitz.open(src)
+        except Exception as e:
+            f.write(f"Error opening PDF: {e}\n")
+            sys.exit()
+        f.write(f"Total pages: {doc.page_count}\n")
+        for i in range(doc.page_count):
+            page = doc.load_page(i)
+            text = page.get_text().strip()
+            words = count_words(text)
+            images = page.get_images(full=True)
+            f.write(f"Page {i + 1}: {words} words, {len(images)} images\n")
+    else:
+        f.write("Type: image file\n")
+        try:
+            from PIL import Image
+            img = Image.open(src)
+            width, height = img.size
+            f.write(f"Dimensions: {width}x{height}\n")
+        except Exception as e:
+            f.write(f"Error opening image: {e}\n")
+PY
+done
+
+exit 0

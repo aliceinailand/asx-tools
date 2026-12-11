@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Dispatch to separate ASX tools without duplicating their logic.
+set -u
+
+show_help() {
+  cat <<'HELP'
+asx-ops - local file and research tool dispatcher
+
+Usage:
+  asx-ops move SOURCE... DESTINATION [options]
+  asx-ops copy SOURCE... DESTINATION [options]
+  asx-ops list PATH... [search options]
+  asx-ops count PATH... [search options]
+  asx-ops read [asx-read options]
+  asx-ops asx-TOOL [the tool's normal options]
+
+Actions:
+  move    Call asx-move with the remaining arguments unchanged.
+  copy    Call asx-copy with the remaining arguments unchanged.
+  list    Call asx-list; it prints matching paths and the count.
+  count   Call asx-list --count-only; it prints only the count.
+  read    Call asx-read with the remaining arguments unchanged.
+
+The individual tools remain separate programs. This command locates a sibling
+tool beside itself first, then searches PATH.
+
+Tool-specific help:
+  asx-ops --help=asx-TOOL
+  asx-ops -h=asx-TOOL
+  asx-ops asx-TOOL --help
+HELP
+}
+
+if (($# == 0)); then
+  show_help
+  exit 0
+fi
+
+dispatch_request="$1"
+shift
+if [[ "$dispatch_request" == --help || "$dispatch_request" == -h ]]; then
+  show_help
+  exit 0
+fi
+
+case "$dispatch_request" in
+  --help=*|-h=*) requested_tool="${dispatch_request#*=}" ;;
+  *) requested_tool="$dispatch_request" ;;
+esac
+
+case "$requested_tool" in
+  move) tool_name=asx-move ;;
+  copy) tool_name=asx-copy ;;
+  list|count) tool_name=asx-list ;;
+  read) tool_name=asx-read ;;
+  asx-*) tool_name="$requested_tool" ;;
+  *) tool_name="asx-$requested_tool" ;;
+esac
+
+ops_script_path="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+ops_bin_dir="$(cd -- "$(dirname -- "$ops_script_path")" 2>/dev/null && pwd -P)"
+tool_path=""
+if [[ -x "$ops_bin_dir/$tool_name" ]]; then
+  tool_path="$ops_bin_dir/$tool_name"
+else
+  tool_path="$(command -v "$tool_name" 2>/dev/null || true)"
+fi
+
+if [[ "$dispatch_request" == --help=* || "$dispatch_request" == -h=* ]]; then
+  [[ -n "$tool_path" ]] || { printf 'ERROR: Tool not found: %s\n' "$tool_name" >&2; exit 127; }
+  exec "$tool_path" --help
+fi
+if [[ -z "$tool_path" || ! -x "$tool_path" ]]; then
+  printf 'ERROR: Tool not found or not executable: %s\n' "$tool_name" >&2
+  exit 127
+fi
+
+case "$requested_tool" in
+  count) exec "$tool_path" --count-only "$@" ;;
+  *) exec "$tool_path" "$@" ;;
+esac

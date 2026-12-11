@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Aggregate index, OCR, and visual reports into a simple ASZM-style summary.
+if [ "$#" -eq 0 ]; then
+  echo "Usage: $0 FILE..." >&2
+  exit 1
+fi
+
+for src in "$@"; do
+  cleaned="${src#file://}"
+  cleaned="${cleaned#\"}"
+  cleaned="${cleaned%\"}"
+  cleaned="${cleaned#\'}"
+  cleaned="${cleaned%\'}"
+  if [ ! -f "$cleaned" ]; then
+    echo "SKIP missing path: $cleaned" >&2
+    continue
+  fi
+  dir=$(dirname "$cleaned")
+  base=$(basename "$cleaned")
+  outdir="$dir/asx-aszm-sub"
+  mkdir -p "$outdir"
+  report="$outdir/${base}-aszm.txt"
+
+  index_rep="$dir/asx-index-sub/${base}-index.txt"
+  pdf_total="-"
+  pdf_text="-"
+  pdf_no_text="-"
+  img_pages="-"
+  if [ -f "$index_rep" ]; then
+    pdf_total=$(grep -m1 "Total pages:" "$index_rep" | awk '{print $3}') || pdf_total="-"
+    pdf_text=$(grep -m1 "Pages with text:" "$index_rep" | awk '{print $4}') || pdf_text="-"
+    pdf_no_text=$(grep -m1 "Pages without text:" "$index_rep" | awk '{print $4}') || pdf_no_text="-"
+    img_pages=$(grep -m1 "Pages with images:" "$index_rep" | awk '{print $4}') || img_pages="-"
+  fi
+
+  ocr_txt="$dir/asx-ocr-sub/${base}-ocr.txt"
+  ocr_chars="-"
+  if [ -f "$ocr_txt" ]; then
+    ocr_chars=$(wc -m <"$ocr_txt" | awk '{print $1}')
+  fi
+
+  visual_rep="$dir/asx-visual-sub/${base}-visual.txt"
+  visual_lines="-"
+  visual_img_lines="-"
+  if [ -f "$visual_rep" ]; then
+    visual_lines=$(grep -c "Page" "$visual_rep" || true)
+    visual_img_lines=$(grep -c "images" "$visual_rep" || true)
+  fi
+
+  class="TEXT"
+  ext="${cleaned##*.}"
+  ext=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
+  if [[ "$ext" =~ ^(png|jpg|jpeg|gif|bmp|tif|tiff)$ ]]; then
+    class="IMAGE_ONLY"
+  fi
+  if [ "$pdf_no_text" != "-" ] && [ "$pdf_no_text" != "0" ]; then
+    class="VISUAL_CORE"
+  fi
+  if [ "$ocr_chars" != "-" ] && [ "$ocr_chars" -gt 0 ]; then
+    class="OCR_TEXT"
+  fi
+  if [ "$visual_lines" != "-" ] && [ "$visual_lines" -gt 0 ] && [ "$pdf_text" != "-" ] && [ "$pdf_text" = "0" ]; then
+    class="IMAGE_ONLY"
+  fi
+
+  {
+    echo "SOURCE:     $cleaned"
+    echo "FILENAME:   $base"
+    echo "PDF PAGES:  $pdf_total"
+    echo "TEXT PAGES: $pdf_text"
+    echo "NO-TEXT PGS:$pdf_no_text"
+    echo "IMAGE PGS:  $img_pages"
+    echo "OCR CHARS:  $ocr_chars"
+    echo "VISUAL PGS: $visual_lines"
+    echo "VISUAL IMG LINES: $visual_img_lines"
+    echo "CLASS:      $class"
+    echo
+    echo "NOTES:"
+    if [ "$class" = "VISUAL_CORE" ]; then
+      echo "- The PDF has pages without extractable text. Consider running asx-ocr and asx-visual."
+    elif [ "$class" = "OCR_TEXT" ]; then
+      echo "- OCR text is available. Review asx-ocr output for extracted content."
+    elif [ "$class" = "IMAGE_ONLY" ]; then
+      echo "- No text pages found. The file is image-only; OCR may be required."
+    else
+      echo "- Text extraction appears complete."
+    fi
+  } >"$report"
+done
+
+exit 0

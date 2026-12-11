@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -u
+
+SESSION="asxterm"
+ROOT="${ASX_TERM_REPORTS:-$HOME/terminal_reports}"
+mkdir -p "$ROOT"
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing command: $1" >&2
+    echo "Install with: sudo apt install -y $1" >&2
+    exit 1
+  }
+}
+stamp() { date +%Y%m%d_%H%M%S; }
+latest_file() { ls -t "$ROOT"/*.txt "$ROOT"/*.log 2>/dev/null | head -1; }
+clean_ansi() { perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\r/\n/g'; }
+session_exists() { tmux has-session -t "$SESSION" 2>/dev/null; }
+ensure_tmux() { need tmux; }
+
+start_session() {
+  ensure_tmux
+  local ts log
+  ts="$(stamp)"
+  log="$ROOT/asx-term_${SESSION}_${ts}.log"
+  if session_exists; then
+    echo "Session already exists: $SESSION"
+    echo "Attach with: asx-term attach"
+    ls -lt "$ROOT"/asx-term_${SESSION}_*.log 2>/dev/null | head -5
+    exit 0
+  fi
+  tmux new-session -d -s "$SESSION" -n main
+  tmux set-option -t "$SESSION" history-limit 200000
+  tmux pipe-pane -t "$SESSION":0.0 -o "cat >> '$log'"
+  cat > "$ROOT/.asx-term_current" <<STATE
+SESSION=$SESSION
+LOG=$log
+STARTED=$(date)
+STATE
+  echo "Started logged terminal session:"
+  echo "  session: $SESSION"
+  echo "  log:     $log"
+  echo "Attach with: asx-term attach"
+}
+
+attach_session() {
+  ensure_tmux
+  if ! session_exists; then
+    echo "No active session. Starting one..."
+    start_session
+  fi
+  tmux attach -t "$SESSION"
+}
+
+new_window() {
+  ensure_tmux
+  if ! session_exists; then start_session; fi
+  tmux new-window -t "$SESSION" -n "${1:-win}"
+  tmux attach -t "$SESSION"
+}
+
+run_named() {
+  ensure_tmux
+  local name="$1"
+  shift || true
+  if ! session_exists; then start_session; fi
+  tmux new-window -t "$SESSION" -n "$name"
+  if [ "$#" -gt 0 ]; then tmux send-keys -t "$SESSION:$name" "$*" C-m; fi
+  tmux attach -t "$SESSION"
+}
+
+capture_session() {
+  ensure_tmux
+  if ! session_exists; then echo "No active ASX Term/tmux session found."; exit 1; fi
+  local ts raw clean
+  ts="$(stamp)"
+  raw="$ROOT/asx-term_capture_${ts}.raw.txt"
+  clean="$ROOT/asx-term_capture_${ts}.txt"
+  tmux capture-pane -pS - -t "$SESSION" > "$raw"
+  clean_ansi < "$raw" > "$clean"
+  echo "Captured current tmux scrollback:"
+  echo "$clean"
+}
+
+latest() {
+  local f
+  f="$(latest_file || true)"
+  if [ -z "${f:-}" ]; then echo "No ASX Term logs found in $ROOT"; exit 1; fi
+  echo "$f"
+}
+
+copy_latest() {
+  local f clean
+  f="$(latest_file || true)"
+  if [ -z "${f:-}" ]; then echo "No ASX Term logs found in $ROOT"; exit 1; fi
+  clean="$ROOT/asx-term_clipboard_$(stamp).txt"
+  clean_ansi < "$f" > "$clean"
+  if command -v xclip >/dev/null 2>&1; then
+    xclip -selection clipboard < "$clean"
+    echo "Copied to clipboard: $clean"
+  elif command -v xsel >/dev/null 2>&1; then
+    xsel --clipboard < "$clean"
+    echo "Copied to clipboard: $clean"
+  else
+    echo "No clipboard tool found; clean file created: $clean"
+    echo "Install with: sudo apt install -y xclip"
+  fi
+}
+
+tail_latest() {
+  local f
+  f="$(latest_file || true)"
+  if [ -z "${f:-}" ]; then echo "No ASX Term logs found in $ROOT"; exit 1; fi
+  echo "Following: $f"
+  tail -F "$f"
+}
+
+status() {
+  echo "ASX TERM STATUS"
+  echo "Root: $ROOT"
+  if session_exists; then
+    echo "tmux session: ACTIVE ($SESSION)"
+    tmux list-windows -t "$SESSION"
+  else
+    echo "tmux session: inactive"
+  fi
+  echo "Recent logs:"
+  ls -lhtr "$ROOT" 2>/dev/null | tail -15
+}
+
+stop_session() {
+  ensure_tmux
+  if session_exists; then
+    capture_session || true
+    tmux kill-session -t "$SESSION"
+    echo "Stopped ASX Term session: $SESSION"
+  else
+    echo "No active ASX Term session."
+  fi
+}
+
+logs() { ls -lt "$ROOT" 2>/dev/null | head -40; }
+
+usage() {
+  cat <<HELP
+asx-term - logged terminal sessions for agent handoff
+
+Usage:
+  asx-term start|attach|new NAME|codex|grok|cap|copy|latest|tail|logs|status|stop
+
+Output directory: $ROOT (override with ASX_TERM_REPORTS)
+Requires tmux. Captures visible terminal output and scrollback; it does not
+record raw keyboard input.
+HELP
+}
+
+case "${1:-help}" in
+  start) start_session ;;
+  attach) attach_session ;;
+  new) shift; new_window "${1:-win}" ;;
+  codex) run_named "codex" "codex" ;;
+  grok) run_named "grok" ;;
+  cap|capture) capture_session ;;
+  copy|clip) copy_latest ;;
+  latest) latest ;;
+  tail) tail_latest ;;
+  logs) logs ;;
+  status) status ;;
+  stop) stop_session ;;
+  help|-h|--help) usage ;;
+  *) echo "Unknown asx-term command: $1" >&2; echo; usage; exit 1 ;;
+esac

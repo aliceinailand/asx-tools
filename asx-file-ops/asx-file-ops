@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# Shared Bash implementation behind asx-list, asx-move, and asx-copy.
+set -u
+
+tool_name="$(basename -- "$0")"
+tool_action=""
+case "$tool_name" in
+  asx-list|asx-move|asx-copy) tool_action="$tool_name" ;;
+  *)
+    case "${1:-}" in
+      asx-list|asx-move|asx-copy) tool_action="$1"; shift ;;
+      *) printf 'Usage: %s asx-list|asx-move|asx-copy [options] ...\n' "$0" >&2; exit 2 ;;
+    esac
+    ;;
+esac
+
+show_help() {
+  cat <<'HELP'
+asx-list PATH... [options]
+asx-move SOURCE... DESTINATION [options]
+asx-copy SOURCE... DESTINATION [options]
+
+Options:
+  -r, --recursive             Include nested subdirectories
+  -p=TERMS, --pattern=TERMS   Search file contents; comma-separated, any term matches
+      --patterns=TERMS        Alias for --pattern
+      --name-pattern=GLOB     Match filenames, e.g. 'qla*.txt'
+      --filetype=EXTS         Include extensions, e.g. pdf,txt
+      --ignore-filetype=EXTS  Exclude extensions, e.g. tmp,log
+  -l, --list                  For move/copy: show plan and exit without changes
+      --dry-run               Show full plan and exit without changes
+  -c, --copy                  For asx-move: copy instead of move
+  -m, --move                  For asx-copy: move instead of copy
+      --no-open-folder        Do not open destination after success
+
+Content search supports plain text, PDF (pdftotext), and DOCX (unzip).
+Directory scans are nonrecursive unless -r or --recursive is supplied.
+HELP
+}
+
+recursive=0 list_only=0 dry_run=0 open_folder=1 copy_override=0 move_override=0 count_only=0
+declare -a positional=() content_patterns=() name_patterns=() include_types=() ignore_types=()
+
+add_csv() {
+  local destination_name="$1" raw_value="$2" item
+  local -n destination_array="$destination_name"
+  IFS=',' read -r -a split_values <<< "$raw_value"
+  for item in "${split_values[@]}"; do
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    [[ -n "$item" ]] && destination_array+=("$item")
+  done
+}
+
+while (($#)); do
+  case "$1" in
+    -h|--help) show_help; exit 0 ;;
+    -r|--recursive) recursive=1; shift ;;
+    -l|--list) list_only=1; shift ;;
+    --count-only) count_only=1; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    --no-open-folder) open_folder=0; shift ;;
+    -c|--copy) copy_override=1; shift ;;
+    -m|--move) move_override=1; shift ;;
+    -p=*|--pattern=*|--patterns=*) add_csv content_patterns "${1#*=}"; shift ;;
+    --name-pattern=*) add_csv name_patterns "${1#*=}"; shift ;;
+    --filetype=*) add_csv include_types "${1#*=}"; shift ;;
+    --ignore-filetype=*) add_csv ignore_types "${1#*=}"; shift ;;
+    -p|--pattern|--patterns|--name-pattern|--filetype|--ignore-filetype)
+      option="$1"; shift
+      (($#)) || { printf 'ERROR: %s requires a value.\n' "$option" >&2; exit 2; }
+      case "$option" in
+        -p|--pattern|--patterns) add_csv content_patterns "$1" ;;
+        --name-pattern) add_csv name_patterns "$1" ;;
+        --filetype) add_csv include_types "$1" ;;
+        --ignore-filetype) add_csv ignore_types "$1" ;;
+      esac
+      shift ;;
+    --) shift; while (($#)); do positional+=("$1"); shift; done ;;
+    -*) printf 'ERROR: Unknown option: %s\n' "$1" >&2; exit 2 ;;
+    *) positional+=("$1"); shift ;;
+  esac
+done
+
+if ((copy_override && move_override)); then printf 'ERROR: Choose at most one of --copy and --move.\n' >&2; exit 2; fi
+if ((copy_override)) && [[ "$tool_action" != asx-move ]]; then printf 'ERROR: --copy is the asx-move override.\n' >&2; exit 2; fi
+if ((move_override)) && [[ "$tool_action" != asx-copy ]]; then printf 'ERROR: --move is the asx-copy override.\n' >&2; exit 2; fi
+
+if [[ "$tool_action" == asx-list ]]; then
+  source_args=("${positional[@]}")
+  ((${#source_args[@]})) || source_args=(.)
+  destination=""
+else
+  if ((${#positional[@]} < 2)); then
+    printf 'ERROR: Provide at least one source and a destination.\n' >&2
+    show_help >&2
+    exit 2
+  fi
+  destination="${positional[${#positional[@]}-1]}"
+  source_args=("${positional[@]:0:${#positional[@]}-1}")
+  destination="${destination/#\~/$HOME}"
+  [[ "$destination" == /* ]] || destination="$PWD/$destination"
+  destination="$(realpath -m -- "$destination" 2>/dev/null || printf '%s' "$destination")"
+fi
+
+if [[ "$tool_action" == asx-move ]]; then
+  operation=move
+  ((copy_override)) && operation=copy
+else
+  operation=copy
+  ((move_override)) && operation=move
+fi
+
+matches_content() {
+  local candidate="$1" extension
+  ((${#content_patterns[@]})) || return 0
+  extension="${candidate##*.}"
+  extension="${extension,,}"
+  if [[ "$extension" == pdf ]]; then
+    command -v pdftotext >/dev/null 2>&1 || return 1
+    pdftotext -enc UTF-8 -- "$candidate" - 2>/dev/null | grep -Fqi --file=<(printf '%s\n' "${content_patterns[@]}")
+    return $?
+  elif [[ "$extension" == docx ]]; then
+    command -v unzip >/dev/null 2>&1 || return 1
+    unzip -p -- "$candidate" 'word/*.xml' 2>/dev/null | sed -E 's/<[^>]*>/ /g' | grep -Fqi --file=<(printf '%s\n' "${content_patterns[@]}")
+    return $?
+  else
+    grep -FqiI --file=<(printf '%s\n' "${content_patterns[@]}") -- "$candidate" 2>/dev/null
+    return $?
+  fi
+}
+
+matches_filters() {
+  local candidate="$1" base extension pattern wanted found
+  base="${candidate##*/}"
+  extension="${base##*.}"
+  [[ "$base" == "$extension" ]] && extension=""
+  extension="${extension,,}"
+  extension="${extension#.}"
+  if ((${#include_types[@]})); then
+    found=0
+    for wanted in "${include_types[@]}"; do
+      wanted="${wanted,,}"; wanted="${wanted#.}"
+      [[ "$extension" == "$wanted" ]] && found=1
+    done
+    ((found)) || return 1
+  fi
+  for wanted in "${ignore_types[@]}"; do
+    wanted="${wanted,,}"; wanted="${wanted#.}"
+    [[ "$extension" == "$wanted" ]] && return 1
+  done
+  if ((${#name_patterns[@]})); then
+    found=0
+    for pattern in "${name_patterns[@]}"; do [[ "${base,,}" == ${pattern,,} ]] && found=1; done
+    ((found)) || return 1
+  fi
+  matches_content "$candidate"
+}
+
+declare -a selected_sources=() selected_relatives=() selected_targets=()
+declare -A seen_source=()
+consider_file() {
+  local candidate="$1" relative="$2" key
+  [[ -f "$candidate" ]] || return 0
+  matches_filters "$candidate" || return 0
+  key="$(realpath -e -- "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+  [[ -n "${seen_source[$key]+x}" ]] && return 0
+  seen_source[$key]=1
+  selected_sources+=("$candidate")
+  selected_relatives+=("$relative")
+}
+
+collect_files() {
+  local input="$1" absolute_root candidate relative
+  input="${input/#\~/$HOME}"
+  if [[ -d "$input" ]]; then
+    absolute_root="$(cd -- "$input" 2>/dev/null && pwd -P)" || return 0
+    if ((recursive)); then
+      while IFS= read -r -d '' candidate; do
+        [[ -n "$destination" && "$candidate" == "$destination/"* ]] && continue
+        relative="${candidate#"$absolute_root"/}"
+        consider_file "$candidate" "$relative"
+      done < <(find "$absolute_root" -path "$absolute_root/.git" -prune -o -path "$absolute_root/.git/*" -prune -o -type f -print0 | sort -z)
+    else
+      while IFS= read -r -d '' candidate; do
+        relative="${candidate#"$absolute_root"/}"
+        consider_file "$candidate" "$relative"
+      done < <(find "$absolute_root" -maxdepth 1 -type f -print0 | sort -z)
+    fi
+  elif [[ -f "$input" ]]; then
+    candidate="$(realpath -e -- "$input" 2>/dev/null || printf '%s' "$input")"
+    consider_file "$candidate" "${candidate##*/}"
+  else
+    printf 'SKIP (not found or not a file/directory): %s\n' "$input" >&2
+  fi
+}
+
+for source_arg in "${source_args[@]}"; do collect_files "$source_arg"; done
+matched_count=${#selected_sources[@]}
+actionable_count=0 conflict_count=0 total_bytes=0
+for index in "${!selected_sources[@]}"; do
+  if [[ "$tool_action" == asx-list ]]; then selected_targets+=(""); continue; fi
+  target="$destination/${selected_relatives[$index]}"
+  selected_targets+=("$target")
+  if [[ "${selected_sources[$index]}" == "$target" || -e "$target" ]]; then
+    ((conflict_count+=1))
+  else
+    ((actionable_count+=1))
+    bytes="$(stat -c '%s' -- "${selected_sources[$index]}" 2>/dev/null || printf '0')"
+    ((total_bytes+=bytes))
+  fi
+done
+
+if [[ "$tool_action" == asx-list ]]; then
+  if ((count_only)); then
+    printf 'Count: %s\n' "$matched_count"
+    exit 0
+  fi
+  for source in "${selected_sources[@]}"; do printf '%s\n' "$source"; done
+  printf 'Count: %s\n' "$matched_count"
+  exit 0
+fi
+
+estimated_seconds="$(awk -v bytes="$total_bytes" -v count="$actionable_count" 'BEGIN { s=bytes/(100*1024*1024)+0.05*count; if(s<1)s=1; printf "%.1f",s }')"
+printf 'Current directory: %s\nOperation: %s\nDestination: %s\n' "$PWD" "$operation" "$destination"
+printf 'Matched files: %s | Ready: %s | Existing destination conflicts: %s | Total size: %s bytes\n' "$matched_count" "$actionable_count" "$conflict_count" "$total_bytes"
+printf 'Estimated time: about %s seconds (rough estimate)\n' "$estimated_seconds"
+for index in "${!selected_sources[@]}"; do
+  target="${selected_targets[$index]}"
+  if [[ "${selected_sources[$index]}" == "$target" || -e "$target" ]]; then
+    printf 'SKIP (destination exists or is the same file): %s -> %s\n' "${selected_sources[$index]}" "$target"
+  else
+    printf '%s -> %s\n' "${selected_sources[$index]}" "$target"
+  fi
+done
+if ((list_only || dry_run)); then
+  if ((list_only)); then printf 'List only; no files changed. Count: %s\n' "$matched_count"; else printf 'Dry run; no files changed. Ready: %s; conflicts: %s\n' "$actionable_count" "$conflict_count"; fi
+  exit 0
+fi
+
+start_ns="$(date +%s%N)"
+completed=0 skipped=0 failed=0
+for index in "${!selected_sources[@]}"; do
+  source="${selected_sources[$index]}"; target="${selected_targets[$index]}"
+  if [[ "$source" == "$target" || -e "$target" ]]; then printf 'SKIP (destination exists or is the same file): %s\n' "$target"; ((skipped+=1)); continue; fi
+  if ! mkdir -p -- "$(dirname -- "$target")"; then printf 'ERROR: Could not create destination directory for %s\n' "$target" >&2; ((failed+=1)); continue; fi
+  if [[ "$operation" == copy ]]; then
+    if cp -p --update=none -- "$source" "$target"; then printf 'COPY: %s -> %s\n' "$source" "$target"; ((completed+=1)); else printf 'ERROR: Copy failed: %s\n' "$source" >&2; ((failed+=1)); fi
+  else
+    if mv -n -- "$source" "$target"; then printf 'MOVE: %s -> %s\n' "$source" "$target"; ((completed+=1)); else printf 'ERROR: Move failed: %s\n' "$source" >&2; ((failed+=1)); fi
+  fi
+done
+end_ns="$(date +%s%N)"
+elapsed="$(awk -v start="$start_ns" -v end="$end_ns" 'BEGIN { printf "%.2f",(end-start)/1000000000 }')"
+printf 'Completed: %s; skipped: %s; failed: %s\nActual elapsed time: %s seconds\n' "$completed" "$skipped" "$failed" "$elapsed"
+if ((completed && open_folder)) && command -v xdg-open >/dev/null 2>&1; then xdg-open "$destination" >/dev/null 2>&1 & fi
+((failed == 0))

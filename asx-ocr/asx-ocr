@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Extract OCR text from PDF pages and image files.
+if [ "$#" -eq 0 ]; then
+  echo "Usage: $0 FILE..." >&2
+  exit 1
+fi
+
+for src in "$@"; do
+  cleaned="${src#file://}"
+  cleaned="${cleaned#\"}"
+  cleaned="${cleaned%\"}"
+  cleaned="${cleaned#\'}"
+  cleaned="${cleaned%\'}"
+  if [ ! -f "$cleaned" ]; then
+    echo "SKIP missing path: $cleaned" >&2
+    continue
+  fi
+  dir=$(dirname "$cleaned")
+  base=$(basename "$cleaned")
+  outdir="$dir/asx-ocr-sub"
+  mkdir -p "$outdir"
+  txt_out="$outdir/${base}-ocr.txt"
+  csv_out="$outdir/${base}-ocr-pages.csv"
+  python3 - "$cleaned" "$txt_out" "$csv_out" <<'PY'
+import sys
+import fitz
+import csv
+import os
+from PIL import Image
+
+try:
+    import pytesseract
+    from shutil import which
+    if not which("tesseract"):
+        pytesseract = None
+except Exception:
+    pytesseract = None
+
+src, txt_path, csv_path = sys.argv[1:4]
+
+def ocr_image(img):
+    """Return OCR text for an image if pytesseract and Tesseract are available."""
+    if pytesseract is None:
+        return ""
+    return pytesseract.image_to_string(img)
+
+if pytesseract is None:
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write("")
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        csv.writer(f).writerow(["source", "chars", "snippet"])
+    sys.exit()
+
+if src.lower().endswith(".pdf"):
+    try:
+        doc = fitz.open(src)
+    except Exception:
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerow(["page", "chars", "snippet"])
+        sys.exit()
+    all_text = []
+    rows = []
+    for i in range(doc.page_count):
+        page = doc.load_page(i)
+        pix = page.get_pixmap()
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        text = ocr_image(img)
+        all_text.append(text)
+        rows.append((i + 1, len(text), text.replace("\n", " ")[:100]))
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write("".join(all_text))
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["page", "chars", "snippet"])
+        w.writerows(rows)
+else:
+    try:
+        img = Image.open(src)
+    except Exception:
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerow(["source", "chars", "snippet"])
+        sys.exit()
+    text = ocr_image(img)
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(text)
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["source", "chars", "snippet"])
+        w.writerow([os.path.basename(src), len(text), text.replace("\n", " ")[:100]])
+PY
+done
+
+exit 0
