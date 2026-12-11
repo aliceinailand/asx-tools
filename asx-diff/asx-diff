@@ -1,0 +1,903 @@
+#!/usr/bin/env bash
+set -u
+IFS=$'\n\t'
+
+BASE="${ASX_TOOLS_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/asx-tools}"
+LOG="$BASE/asx-diff_command_log.txt"
+INFO="$BASE/cmdline_info.txt"
+
+mkdir -p "$BASE" 2>/dev/null || true
+
+write_info() {
+  touch "$INFO" 2>/dev/null || true
+
+  if ! grep -q "File comparer:" "$INFO" 2>/dev/null; then
+    cat >> "$INFO" <<'INFO_EOF'
+
+File comparer:
+  asx-diff [options] file1 file2 [file3...]
+  asx-diff -o file1 file2
+  asx-diff -e file1 file2
+  asx-diff -o -e file1 file2
+  asx-diff -o=reportname.txt file1 file2
+
+Purpose:
+  Compare files and report metadata, duplicate pages, similar pages, and different pages.
+
+Options:
+  -o, --output          Save report as a .txt file in asx-diff-sub
+  -o=name.txt           Save report using a custom report filename inside asx-diff-sub
+  -e, --elaborate       Include detailed page/chunk notes and line-by-line text diffs
+  --full                With -e, do not cap detailed diff pages/lines
+  -h, --help            Show help
+  -list, --list         Show help
+
+Output folder:
+  asx-diff-sub
+
+Notes:
+  asx-diff does not recurse and does not delete files.
+  PDF page numbers are real PDF pages.
+  TXT/MD/JSON/DOCX page numbers are generated page/chunk numbers.
+  Duplicate pages are exact matches.
+  Similar pages are related/overlapping but not identical.
+INFO_EOF
+  fi
+}
+
+write_info
+
+python3 - "$@" <<'PY'
+import sys, os, re, json, hashlib, tempfile, subprocess, shutil, difflib, datetime, urllib.parse
+from pathlib import Path
+
+BASE = Path(os.environ.get("ASX_TOOLS_HOME") or (Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "asx-tools"))
+LOG = BASE / "asx-diff_command_log.txt"
+BASE.mkdir(parents=True, exist_ok=True)
+
+def now_stamp():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+def log_line(msg):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{now_stamp()}] {msg}\n")
+    except Exception:
+        pass
+
+def clean_path(s):
+    s = str(s).strip()
+
+    if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+        s = s[1:-1]
+
+    if s.startswith("file://"):
+        p = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(p.path)
+
+    s = urllib.parse.unquote(s)
+    return s
+
+def show_help():
+    print("""asx-diff = Alison Scorpion file difference reporter
+
+Usage:
+  asx-diff [options] file1 file2 [file3...]
+  asx-diff -o file1 file2
+  asx-diff -e file1 file2
+  asx-diff -o -e file1 file2
+  asx-diff -o=reportname.txt file1 file2
+
+Options:
+  -o, --output          Save report as a .txt file in asx-diff-sub
+  -o=name.txt           Save report using a custom report filename inside asx-diff-sub
+  -e, --elaborate       Include detailed notes and line-by-line text diffs
+  --full                With -e, do not cap detailed diff pages/lines
+  -h, --help            Show help
+  -list, --list         Show help
+
+Supported content comparison:
+  pdf, txt, md, docx, json
+
+Fallback behavior:
+  Unsupported files receive metadata and exact hash comparison only.
+
+Output folder:
+  asx-diff-sub
+
+Important:
+  asx-diff does not recurse.
+  asx-diff does not delete anything.
+  PDF page numbers are true PDF pages.
+  TXT/MD/JSON/DOCX page numbers are generated page/chunk numbers.
+
+Report lanes:
+  Duplicate pages: exact/identical page or chunk match
+  Similar pages: related/overlapping but not identical
+  Different pages: materially different or missing
+""")
+
+def parse_args(argv):
+    output = False
+    output_name = None
+    elaborate = False
+    full = False
+    files = []
+
+    for arg in argv:
+        if arg in ("-h", "--help", "-list", "--list"):
+            return {"help": True}
+        elif arg in ("-o", "--output"):
+            output = True
+        elif arg.startswith("-o="):
+            output = True
+            output_name = arg.split("=", 1)[1].strip()
+        elif arg.startswith("--output="):
+            output = True
+            output_name = arg.split("=", 1)[1].strip()
+        elif arg in ("-e", "--elaborate"):
+            elaborate = True
+        elif arg == "--full":
+            full = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option: {arg}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            files.append(clean_path(arg))
+
+    return {
+        "help": False,
+        "output": output,
+        "output_name": output_name,
+        "elaborate": elaborate,
+        "full": full,
+        "files": files,
+    }
+
+def at_least_two_message():
+    print("""At least two files are necessary for asx-diff.
+
+Examples:
+  asx-diff file1.pdf file2.pdf
+  asx-diff -o file1.pdf file2.pdf
+  asx-diff -e file1.pdf file2.pdf
+  asx-diff -o -e file1.pdf file2.pdf
+""")
+
+def run_cmd(cmd, timeout=120):
+    try:
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout
+        )
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return 999, "", str(e)
+
+def stat_birth(path):
+    rc, out, err = run_cmd(["stat", "-c", "%w", path], timeout=10)
+    val = out.strip() if rc == 0 else ""
+
+    if not val or val == "-":
+        return "Unavailable on this filesystem"
+
+    return val
+
+def mime_type(path):
+    rc, out, err = run_cmd(["file", "-b", "--mime-type", path], timeout=10)
+    return out.strip() if rc == 0 and out.strip() else "unknown"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+
+    return h.hexdigest()
+
+def human_size(n):
+    units = ["B", "KB", "MB", "GB", "TB"]
+    x = float(n)
+
+    for u in units:
+        if x < 1024 or u == units[-1]:
+            if u == "B":
+                return f"{int(x)} {u}"
+            return f"{x:.2f} {u}"
+        x /= 1024
+
+def ext_lower(path):
+    return Path(path).suffix.lower().lstrip(".")
+
+def normalize_text(s):
+    s = s.replace("\x00", " ")
+    s = re.sub(r"\s+", " ", s, flags=re.M).strip().lower()
+    return s
+
+def text_hash(s):
+    return hashlib.sha256(normalize_text(s).encode("utf-8", "replace")).hexdigest()
+
+def truncate(s, n=520):
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) <= n:
+        return s
+    return s[:n].rstrip() + "..."
+
+def paginate_text(text, lines_per_page=55, chars_per_page=4500):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    if "\f" in text:
+        pages = [p.strip("\n") for p in text.split("\f")]
+        pages = [p for p in pages if p.strip()]
+        if pages:
+            return pages
+
+    lines = text.splitlines()
+    pages = []
+    buf = []
+    char_count = 0
+
+    for line in lines:
+        buf.append(line)
+        char_count += len(line) + 1
+
+        if len(buf) >= lines_per_page or char_count >= chars_per_page:
+            pages.append("\n".join(buf))
+            buf = []
+            char_count = 0
+
+    if buf or not pages:
+        pages.append("\n".join(buf))
+
+    return pages
+
+def extract_docx_text_zip(path):
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml")
+
+        root = ET.fromstring(xml)
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        pieces = []
+
+        for p in root.findall(".//w:p", ns):
+            texts = [t.text or "" for t in p.findall(".//w:t", ns)]
+            if texts:
+                pieces.append("".join(texts))
+
+        return "\n".join(pieces)
+
+    except Exception as e:
+        return f"[DOCX extraction failed: {e}]"
+
+def extract_pdf_text_pages(path):
+    if shutil.which("pdftotext"):
+        rc, out, err = run_cmd(
+            ["pdftotext", "-layout", "-enc", "UTF-8", path, "-"],
+            timeout=300
+        )
+
+        if rc == 0:
+            return paginate_text(out)
+
+        return [f"[PDF text extraction failed: {err.strip()}]"]
+
+    return ["[PDF text extraction unavailable: missing pdftotext]"]
+
+def extract_text_pages(path):
+    ext = ext_lower(path)
+    notes = []
+
+    try:
+        if ext == "pdf":
+            return extract_pdf_text_pages(path), notes
+
+        if ext in ("txt", "md"):
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+            return paginate_text(text), notes
+
+        if ext == "json":
+            raw = Path(path).read_text(encoding="utf-8", errors="replace")
+
+            try:
+                obj = json.loads(raw)
+                text = json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2)
+                notes.append("JSON normalized before comparison")
+            except Exception as e:
+                text = raw
+                notes.append(f"Invalid JSON; raw text used: {e}")
+
+            return paginate_text(text), notes
+
+        if ext == "docx":
+            if shutil.which("pandoc"):
+                rc, out, err = run_cmd(["pandoc", path, "-t", "plain"], timeout=300)
+
+                if rc == 0:
+                    return paginate_text(out), notes
+
+                notes.append(f"pandoc failed; zip XML fallback used: {err.strip()}")
+
+            text = extract_docx_text_zip(path)
+            return paginate_text(text), notes
+
+        return [], ["Unsupported for text/page extraction; metadata/hash comparison only"]
+
+    except Exception as e:
+        return [], [f"Text extraction failed: {e}"]
+
+def ahash_image(path):
+    try:
+        from PIL import Image
+
+        img = Image.open(path).convert("L").resize((32, 32))
+        pixels = list(img.getdata())
+        avg = sum(pixels) / len(pixels)
+        bits = "".join("1" if p >= avg else "0" for p in pixels)
+        return bits
+
+    except Exception:
+        return None
+
+def hamming(a, b):
+    if not a or not b or len(a) != len(b):
+        return None
+
+    return sum(x != y for x, y in zip(a, b))
+
+def render_pdf_visual_hashes(path):
+    if not shutil.which("pdftoppm"):
+        return [], "missing pdftoppm; visual comparison unavailable"
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            prefix = str(Path(td) / "page")
+            rc, out, err = run_cmd(
+                ["pdftoppm", "-r", "72", "-png", path, prefix],
+                timeout=600
+            )
+
+            if rc != 0:
+                return [], f"pdftoppm failed: {err.strip()}"
+
+            imgs = sorted(
+                Path(td).glob("page-*.png"),
+                key=lambda p: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", p.name)]
+            )
+
+            hashes = []
+
+            for img in imgs:
+                exact = sha256_file(str(img))
+                ah = ahash_image(str(img))
+                hashes.append({"exact": exact, "ahash": ah})
+
+            return hashes, ""
+
+    except Exception as e:
+        return [], f"visual render failed: {e}"
+
+def analyze_file(path):
+    p = Path(path)
+    st = p.stat()
+    pages, notes = extract_text_pages(str(p))
+    visual = []
+    visual_note = ""
+
+    if ext_lower(str(p)) == "pdf":
+        visual, visual_note = render_pdf_visual_hashes(str(p))
+
+        if visual_note:
+            notes.append(visual_note)
+
+    full_text = "\n\f\n".join(pages)
+    words = re.findall(r"\b\w+\b", full_text)
+
+    info = {
+        "path": str(p),
+        "filename": p.name,
+        "extension": ext_lower(str(p)) or "none",
+        "creation_date": stat_birth(str(p)),
+        "modified_date": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "filesize_bytes": st.st_size,
+        "filesize_human": human_size(st.st_size),
+        "mime_type": mime_type(str(p)),
+        "sha256": sha256_file(str(p)),
+        "page_label": "Page" if ext_lower(str(p)) == "pdf" else "Page/Chunk",
+        "pages": pages,
+        "page_hashes": [text_hash(x) for x in pages],
+        "visual_hashes": visual,
+        "content_hash": text_hash(full_text),
+        "word_count": len(words),
+        "char_count": len(full_text),
+        "notes": notes,
+    }
+
+    return info
+
+def ratio(a, b):
+    aa = normalize_text(a)
+    bb = normalize_text(b)
+
+    if not aa and not bb:
+        return 1.0
+
+    if not aa or not bb:
+        return 0.0
+
+    return difflib.SequenceMatcher(None, aa, bb).ratio()
+
+def visual_similarity(v1, v2):
+    if not v1 or not v2:
+        return None
+
+    if v1.get("exact") and v2.get("exact") and v1["exact"] == v2["exact"]:
+        return 1.0
+
+    hd = hamming(v1.get("ahash"), v2.get("ahash"))
+
+    if hd is None:
+        return None
+
+    return max(0.0, 1.0 - (hd / 1024.0))
+
+def term_overlap(a, b, limit=12):
+    stop = set("""
+the and for that with from this have are was were has not you your but all any can
+into its their there about pages page file files
+""".split())
+
+    def top(s):
+        words = [w.lower() for w in re.findall(r"\b[a-zA-Z][a-zA-Z0-9_]{2,}\b", s)]
+        freq = {}
+
+        for w in words:
+            if w in stop:
+                continue
+            freq[w] = freq.get(w, 0) + 1
+
+        return [w for w, c in sorted(freq.items(), key=lambda x: (-x[1], x[0]))[:limit]]
+
+    ta, tb = top(a), top(b)
+    common = [w for w in ta if w in tb]
+    return common
+
+def split_units(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    paras = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n+", text)]
+    paras = [p for p in paras if len(p) >= 40]
+
+    if len(paras) >= 2:
+        return paras[:180]
+
+    sentences = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", text).strip())
+    sentences = [s.strip() for s in sentences if len(s.strip()) >= 40]
+    return sentences[:240]
+
+def similar_excerpts(a, b, max_pairs=3):
+    ua = split_units(a)
+    ub = split_units(b)
+
+    if not ua or not ub:
+        return []
+
+    pairs = []
+
+    for i, xa in enumerate(ua):
+        nxa = normalize_text(xa)
+
+        for j, xb in enumerate(ub):
+            nxb = normalize_text(xb)
+
+            if not nxa or not nxb:
+                continue
+
+            if nxa == nxb:
+                score = 1.0
+            else:
+                score = difflib.SequenceMatcher(None, nxa, nxb).ratio()
+
+            if score >= 0.62:
+                pairs.append((score, i, j, xa, xb))
+
+    pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+
+    selected = []
+    used_a = set()
+    used_b = set()
+
+    for score, i, j, xa, xb in pairs:
+        if i in used_a or j in used_b:
+            continue
+
+        selected.append({
+            "score": score,
+            "a": truncate(xa),
+            "b": truncate(xb),
+        })
+
+        used_a.add(i)
+        used_b.add(j)
+
+        if len(selected) >= max_pairs:
+            break
+
+    return selected
+
+def page_compare(a, b):
+    max_pages = max(
+        len(a["pages"]),
+        len(b["pages"]),
+        len(a.get("visual_hashes", [])),
+        len(b.get("visual_hashes", []))
+    )
+
+    duplicate = []
+    similar = []
+    different = []
+    non_identical = []
+    details = []
+
+    for i in range(max_pages):
+        pa = a["pages"][i] if i < len(a["pages"]) else ""
+        pb = b["pages"][i] if i < len(b["pages"]) else ""
+        tha = a["page_hashes"][i] if i < len(a["page_hashes"]) else None
+        thb = b["page_hashes"][i] if i < len(b["page_hashes"]) else None
+        va = a["visual_hashes"][i] if i < len(a.get("visual_hashes", [])) else None
+        vb = b["visual_hashes"][i] if i < len(b.get("visual_hashes", [])) else None
+
+        tr = ratio(pa, pb) if (pa or pb) else None
+        vs = visual_similarity(va, vb)
+
+        exact_text = bool(tha and thb and tha == thb)
+        exact_visual = bool(va and vb and va.get("exact") == vb.get("exact"))
+        exact = exact_text or exact_visual
+
+        best = max([x for x in (tr, vs) if x is not None], default=0.0)
+
+        excerpts = []
+
+        if exact:
+            duplicate.append(i + 1)
+        elif best >= 0.88:
+            similar.append((i + 1, best))
+            non_identical.append(i + 1)
+            excerpts = similar_excerpts(pa, pb)
+        else:
+            different.append(i + 1)
+            non_identical.append(i + 1)
+
+            if best >= 0.50:
+                excerpts = similar_excerpts(pa, pb, max_pairs=2)
+
+        details.append({
+            "page": i + 1,
+            "text_ratio": tr,
+            "visual_ratio": vs,
+            "best_ratio": best,
+            "exact_text": exact_text,
+            "exact_visual": exact_visual,
+            "common_terms": term_overlap(pa, pb),
+            "similar_excerpts": excerpts,
+            "a_text": pa,
+            "b_text": pb,
+        })
+
+    full_ratio = ratio("\n".join(a["pages"]), "\n".join(b["pages"]))
+
+    return {
+        "duplicate": duplicate,
+        "similar": similar,
+        "different": different,
+        "non_identical": non_identical,
+        "details": details,
+        "full_ratio": full_ratio,
+    }
+
+def format_ranges(nums):
+    nums = sorted(set(nums))
+
+    if not nums:
+        return "None"
+
+    ranges = []
+    start = prev = nums[0]
+
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = n
+
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ", ".join(ranges)
+
+def safe_report_name(name):
+    name = Path(name).name.strip() if name else ""
+
+    if not name:
+        return None
+
+    if not name.lower().endswith(".txt"):
+        name += ".txt"
+
+    return re.sub(r"[^A-Za-z0-9._\-\[\] ]+", "_", name)
+
+def make_report(files, infos, elaborate=False, full=False):
+    lines = []
+
+    lines.append("asx-diff = Alison Scorpion file difference report")
+    lines.append(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append("")
+    lines.append(f"Files compared: {len(infos)}")
+    lines.append("Filenames compared:")
+
+    for idx, info in enumerate(infos, 1):
+        lines.append(f"  {idx}. {info['path']}")
+
+    lines.append("")
+    lines.append("File metadata")
+    lines.append("-------------")
+
+    for idx, info in enumerate(infos, 1):
+        lines.append(f"[{idx}] {info['filename']}")
+        lines.append(f"  Filename: {info['filename']}")
+        lines.append(f"  Creation Date: {info['creation_date']}")
+        lines.append(f"  Modified Date: {info['modified_date']}")
+        lines.append(f"  Filesize: {info['filesize_human']} ({info['filesize_bytes']} bytes)")
+        lines.append(f"  Extension: {info['extension']}")
+        lines.append(f"  MIME Type: {info['mime_type']}")
+        lines.append(f"  SHA256: {info['sha256']}")
+        lines.append(f"  Content Hash: {info['content_hash']}")
+        lines.append(f"  {info['page_label']} Count: {len(info['pages']) if info['pages'] else 'N/A'}")
+
+        if info.get("visual_hashes"):
+            lines.append(f"  Visual PDF Pages Rendered: {len(info['visual_hashes'])}")
+
+        lines.append(f"  Word Count: {info['word_count']}")
+        lines.append(f"  Character Count: {info['char_count']}")
+
+        if info["notes"]:
+            lines.append("  Notes:")
+            for n in info["notes"]:
+                lines.append(f"    - {n}")
+
+        lines.append("")
+
+    base = infos[0]
+
+    lines.append("Comparison method")
+    lines.append("-----------------")
+    lines.append(f"Baseline file: {base['filename']}")
+    lines.append("Each additional file is compared against the baseline file.")
+    lines.append("Duplicate pages are exact/identical page or chunk matches.")
+    lines.append("Similar pages are related/overlapping but not identical.")
+    lines.append("Different pages are materially different or missing.")
+    lines.append("For PDFs, asx-diff compares extracted page text and rendered page image hashes.")
+    lines.append("For TXT/MD/JSON/DOCX, asx-diff compares generated page/chunk text and can show similar sentence/paragraph excerpts.")
+    lines.append("")
+
+    for target in infos[1:]:
+        cmp = page_compare(base, target)
+
+        title = f"Comparison: {base['filename']}  VS  {target['filename']}"
+        lines.append(title)
+        lines.append("=" * len(title))
+
+        exact_same_file = base["sha256"] == target["sha256"]
+        same_content = base["content_hash"] == target["content_hash"]
+
+        lines.append(f"Exact same file hash: {'YES' if exact_same_file else 'NO'}")
+        lines.append(f"Same normalized content hash: {'YES' if same_content else 'NO'}")
+        lines.append(f"Overall text similarity: {cmp['full_ratio'] * 100:.2f}%")
+        lines.append(f"Duplicate pages: {format_ranges(cmp['duplicate'])}")
+
+        if cmp["similar"]:
+            similar_str = ", ".join([f"{p} ({s * 100:.1f}%)" for p, s in cmp["similar"][:80]])
+
+            if len(cmp["similar"]) > 80:
+                similar_str += f", ... +{len(cmp['similar']) - 80} more"
+
+            lines.append(f"Similar pages: {similar_str}")
+        else:
+            lines.append("Similar pages: None detected")
+
+        lines.append(f"Different pages: {format_ranges(cmp['different'])}")
+        lines.append(f"Non-identical pages: {format_ranges(cmp['non_identical'])}")
+        lines.append("")
+
+        similar_details = [
+            d for d in cmp["details"]
+            if d["page"] in [p for p, s in cmp["similar"]]
+        ]
+
+        if similar_details:
+            lines.append("Similar page excerpt preview")
+            lines.append("----------------------------")
+
+            max_sim_preview = len(similar_details) if full else min(len(similar_details), 12)
+
+            for d in similar_details[:max_sim_preview]:
+                lines.append(f"{base['page_label']} {d['page']}:")
+
+                if d["text_ratio"] is not None:
+                    lines.append(f"  Text similarity: {d['text_ratio'] * 100:.2f}%")
+
+                if d["visual_ratio"] is not None:
+                    lines.append(f"  Visual similarity: {d['visual_ratio'] * 100:.2f}%")
+
+                if d["similar_excerpts"]:
+                    lines.append("  Similar sentence/paragraph excerpts:")
+
+                    for ex in d["similar_excerpts"]:
+                        lines.append(f"    Similarity: {ex['score'] * 100:.2f}%")
+                        lines.append(f"    A: {ex['a']}")
+                        lines.append(f"    B: {ex['b']}")
+                else:
+                    lines.append("  Similar sentence/paragraph excerpts: none isolated")
+
+                lines.append("")
+
+            if max_sim_preview < len(similar_details):
+                lines.append(f"Similar excerpt preview capped at {max_sim_preview} pages/chunks. Use --full for all similar pages/chunks.")
+                lines.append("")
+
+        if elaborate:
+            lines.append("Elaborated details")
+            lines.append("------------------")
+
+            detail_pages = [
+                d for d in cmp["details"]
+                if d["page"] in cmp["non_identical"]
+            ]
+
+            if not detail_pages:
+                lines.append("No non-identical pages/chunks detected.")
+
+            max_pages = len(detail_pages) if full else min(len(detail_pages), 20)
+
+            for d in detail_pages[:max_pages]:
+                lines.append(f"{base['page_label']} {d['page']}:")
+
+                if d["text_ratio"] is not None:
+                    lines.append(f"  Text similarity: {d['text_ratio'] * 100:.2f}%")
+                else:
+                    lines.append("  Text similarity: unavailable")
+
+                if d["visual_ratio"] is not None:
+                    lines.append(f"  Visual similarity: {d['visual_ratio'] * 100:.2f}%")
+
+                if d["best_ratio"] >= 0.88:
+                    lines.append("  Classification: SIMILAR PAGE — related/overlapping, but not duplicate")
+                elif d["best_ratio"] >= 0.50:
+                    lines.append("  Classification: DIFFERENT PAGE — partial overlap / moderate similarity")
+                else:
+                    lines.append("  Classification: DIFFERENT PAGE — materially different or missing content")
+
+                if d["common_terms"]:
+                    lines.append("  Common terms: " + ", ".join(d["common_terms"][:12]))
+
+                if d["similar_excerpts"]:
+                    lines.append("  Similar sentence/paragraph excerpts:")
+
+                    for ex in d["similar_excerpts"]:
+                        lines.append(f"    Similarity: {ex['score'] * 100:.2f}%")
+                        lines.append(f"    A: {ex['a']}")
+                        lines.append(f"    B: {ex['b']}")
+
+                a_lines = d["a_text"].splitlines()
+                b_lines = d["b_text"].splitlines()
+
+                if a_lines or b_lines:
+                    udiff = list(difflib.unified_diff(
+                        a_lines,
+                        b_lines,
+                        fromfile=f"{base['filename']}:{d['page']}",
+                        tofile=f"{target['filename']}:{d['page']}",
+                        lineterm=""
+                    ))
+
+                    if udiff:
+                        cap = len(udiff) if full else min(len(udiff), 120)
+                        lines.append("  Line-by-line diff:")
+
+                        for line in udiff[:cap]:
+                            lines.append("    " + line)
+
+                        if cap < len(udiff):
+                            lines.append(f"    [...diff capped: {len(udiff) - cap} additional lines omitted. Use --full with -e for all lines...]")
+                    else:
+                        lines.append("  Line-by-line diff: no extracted-text line differences")
+                else:
+                    lines.append("  Line-by-line diff: no extracted text available for this page/chunk")
+
+                lines.append("")
+
+            if max_pages < len(detail_pages):
+                lines.append(f"Detailed page notes capped at {max_pages} pages/chunks. Use --full with -e for all non-identical pages/chunks.")
+                lines.append("")
+
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+def main():
+    args = parse_args(sys.argv[1:])
+
+    if args.get("help"):
+        show_help()
+        return 0
+
+    files = args.get("files", [])
+
+    if len(files) < 2:
+        at_least_two_message()
+        return 2
+
+    clean_files = []
+
+    for f in files:
+        if os.path.isdir(f):
+            print(f"ERROR: asx-diff compares files only, not directories: {f}", file=sys.stderr)
+            print("asx-diff intentionally has no recursive directory mode.", file=sys.stderr)
+            return 2
+
+        if not os.path.isfile(f):
+            print(f"ERROR: File not found: {f}", file=sys.stderr)
+            return 2
+
+        clean_files.append(os.path.abspath(f))
+
+    log_line("RUN asx-diff " + " ".join(sys.argv[1:]))
+
+    infos = []
+
+    for f in clean_files:
+        try:
+            infos.append(analyze_file(f))
+        except Exception as e:
+            print(f"ERROR analyzing {f}: {e}", file=sys.stderr)
+            return 1
+
+    report = make_report(
+        clean_files,
+        infos,
+        args.get("elaborate", False),
+        args.get("full", False)
+    )
+
+    print(report, end="")
+
+    if args.get("output"):
+        first_dir = Path(clean_files[0]).parent
+        outdir = first_dir / "asx-diff-sub"
+        outdir.mkdir(parents=True, exist_ok=True)
+
+        name = safe_report_name(args.get("output_name"))
+
+        if not name:
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            stem1 = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(clean_files[0]).stem)[:80]
+            stem2 = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(clean_files[1]).stem)[:80]
+            name = f"{stem1}_VS_{stem2}_asx-diff_{ts}.txt"
+
+        outpath = outdir / name
+        outpath.write_text(report, encoding="utf-8")
+
+        print(f"\nSaved report: {outpath}")
+        log_line(f"SAVED report {outpath}")
+
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY

@@ -1,0 +1,1041 @@
+#!/usr/bin/env bash
+set -u
+IFS=$'\n\t'
+
+BASE="${ASX_TOOLS_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/asx-tools}"
+LOG="$BASE/asx-merge_command_log.txt"
+INFO="$BASE/cmdline_info.txt"
+
+mkdir -p "$BASE" 2>/dev/null || true
+
+# Default recursive exclusions.
+EXCLUDE_PATTERNS=(node_modules .git venv .venv __pycache__ dist build asx-merge-sub)
+
+timestamp() {
+  date '+%Y-%m-%d %H:%M:%S %Z'
+}
+
+log_line() {
+  printf '[%s] %s\n' "$(timestamp)" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  log_line "ERROR: $*"
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+clean_path() {
+  python3 - "$1" <<'CLEANPATH_PY'
+import sys, urllib.parse, os
+
+s = sys.argv[1].strip()
+
+if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+    s = s[1:-1]
+
+if s.startswith("file://"):
+    parsed = urllib.parse.urlparse(s)
+    s = urllib.parse.unquote(parsed.path)
+
+s = urllib.parse.unquote(s)
+
+if s.startswith("~/"):
+    s = os.path.expanduser(s)
+
+print(s)
+CLEANPATH_PY
+}
+
+canonical_path() {
+  local f="$1"
+
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$f"
+  else
+    python3 - "$f" <<'CANONICAL_PY'
+import sys, os
+print(os.path.abspath(sys.argv[1]))
+CANONICAL_PY
+  fi
+}
+
+ext_lower() {
+  local f="${1##*.}"
+  printf '%s\n' "${f,,}"
+}
+
+is_supported_input() {
+  case "$(ext_lower "$1")" in
+    pdf|txt|md|py|log|csv|tsv|docx|json|jpg|jpeg|png|webp) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+add_excludes() {
+  local raw="$1"
+  local oldifs="$IFS"
+  local part
+
+  IFS=','
+  for part in $raw; do
+    IFS="$oldifs"
+
+    part="${part#"${part%%[![:space:]]*}"}"
+    part="${part%"${part##*[![:space:]]}"}"
+
+    if [[ -n "$part" ]]; then
+      EXCLUDE_PATTERNS+=("$part")
+      log_line "EXCLUDE pattern added: $part"
+    fi
+
+    IFS=','
+  done
+
+  IFS="$oldifs"
+}
+
+path_is_excluded() {
+  local path="$1"
+  local base
+  local pat
+
+  base="$(basename "$path")"
+
+  for pat in "${EXCLUDE_PATTERNS[@]}"; do
+    [[ -z "$pat" ]] && continue
+
+    # Exact basename match:
+    #   node_modules
+    #   .git
+    #   package-lock.json
+    if [[ "$base" == "$pat" ]]; then
+      return 0
+    fi
+
+    # Directory segment match:
+    #   /node_modules/
+    #   /.git/
+    #   /dist/
+    case "$path" in
+      *"/$pat/"*) return 0 ;;
+    esac
+
+    # Glob/path match:
+    #   *.png
+    #   web/*
+    case "$path" in
+      $pat) return 0 ;;
+    esac
+  done
+
+  return 1
+}
+
+looks_like_path_root() {
+  local x="$1"
+
+  case "$x" in
+    /*|./*|../*|~/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+repair_split_paths() {
+  local parts=("$@")
+  local repaired=()
+  local i=0
+  local j
+  local token
+  local clean
+  local candidate
+  local clean_candidate
+  local best
+  local best_j
+  local parent_dir
+
+  while [[ "$i" -lt "${#parts[@]}" ]]; do
+    token="${parts[$i]}"
+    clean="$(clean_path "$token")"
+
+    # Case 1: token already exists exactly.
+    if [[ -e "$clean" ]]; then
+      repaired+=("$clean")
+      i=$((i + 1))
+      continue
+    fi
+
+    # Case 2: token does not exist, but looks like the beginning of a path.
+    # Example from Bash word splitting:
+    #   /path/to/research-folder
+    #   folder-name
+    #
+    # Parent exists:
+    #   /path/to
+    #
+    # Next token is not its own rooted path:
+    #   Audit
+    #
+    # Therefore try:
+    #   /path/to/research-folder folder-name
+    best=""
+    best_j="$i"
+
+    if looks_like_path_root "$clean"; then
+      parent_dir="$(dirname "$clean")"
+
+      if [[ -d "$parent_dir" ]]; then
+        candidate="$clean"
+        j=$((i + 1))
+
+        while [[ "$j" -lt "${#parts[@]}" ]]; do
+          # If the next token is its own rooted path, stop.
+          # That likely means the user gave a second path.
+          if looks_like_path_root "$(clean_path "${parts[$j]}")"; then
+            break
+          fi
+
+          candidate="$candidate ${parts[$j]}"
+          clean_candidate="$(clean_path "$candidate")"
+
+          if [[ -e "$clean_candidate" ]]; then
+            best="$clean_candidate"
+            best_j="$j"
+          fi
+
+          j=$((j + 1))
+        done
+      fi
+    fi
+
+    if [[ -n "$best" ]]; then
+      repaired+=("$best")
+      log_line "RECOVERED split path: $best"
+      i=$((best_j + 1))
+    else
+      repaired+=("$clean")
+      i=$((i + 1))
+    fi
+  done
+
+  printf '%s\n' "${repaired[@]}"
+}
+
+show_help() {
+  cat <<'HELP'
+asx-merge = Alison Scorpion file merger
+asx-join  = alias for asx-merge
+
+Usage:
+  asx-merge [options] [pdf|txt|md|docx|json] file1 file2 file3 ...
+  asx-merge [options] [pdf|txt|md|docx|json] folder
+  asx-merge [options] file1 file2 file3 ...
+  asx-merge [options] folder
+
+Default:
+  If no output type is given, asx-merge defaults to PDF.
+
+Options:
+  -r, --recursive      Include files from subdirectories when input is a folder
+  -d, --delete-bad     Delete only rejected empty/bad/mismatched files
+  -e, --exclude        Exclude file/folder/pattern. Supports comma lists and repeated use.
+
+Supported input:
+  pdf, txt, md, py, log, csv, tsv, docx, json, jpg, jpeg, png, webp
+
+Supported output:
+  pdf
+  txt
+  md
+  docx
+  json
+
+Rules:
+  A single folder is valid input.
+  asx-merge does not require two folders.
+  It scans the folder and requires at least two mergeable files inside it.
+
+  Python files are treated as text/documentation and are never executed.
+  JSON, LOG, CSV, and TSV files are treated as text/documentation.
+
+Path repair:
+  If Bash splits an unquoted path with spaces, asx-merge tries to repair it only when
+  the reconstructed path exists.
+
+Example:
+  asx-merge pdf 'sample1.txt' 'sample2.txt'
+  asx-merge pdf -r '/path/to/My Folder'
+  asx-merge pdf -r /path/to/My Folder
+
+Output folder:
+  asx-merge-sub
+
+Alias:
+  asx-join file1 file2
+  asx-join -r folder
+HELP
+}
+
+write_info() {
+  touch "$INFO" 2>/dev/null || return 0
+
+  if ! grep -q "File merger / joiner:" "$INFO" 2>/dev/null; then
+    cat >> "$INFO" <<'INFO_EOF'
+
+File merger / joiner:
+  asx-merge [options] [pdf|txt|md|docx|json] file1 file2 file3 ...
+  asx-join  [options] [pdf|txt|md|docx|json] file1 file2 file3 ...
+
+Default PDF:
+  asx-merge file1 file2
+  asx-join file1 file2
+
+Folder input:
+  asx-merge pdf -r folder
+  asx-join pdf -r folder
+
+Exclude:
+  asx-merge -r -e=node_modules,.git,dist,build folder
+
+Supported input:
+  pdf, txt, md, py, log, csv, tsv, docx, json, jpg, jpeg, png, webp
+
+Path repair:
+  asx-merge tries to repair unquoted paths with spaces when the reconstructed path exists.
+
+Output folder:
+  asx-merge-sub
+
+Logs:
+  $BASE/asx-merge_command_log.txt
+
+Program:
+  /usr/local/bin/asx-merge
+
+Alias:
+  asx-join -> asx-merge
+INFO_EOF
+  fi
+}
+
+bad_file() {
+  local reason="$1"
+  local f="$2"
+  local delete_bad="${3:-0}"
+
+  echo "SKIP ${reason}: $f" >&2
+  log_line "SKIP ${reason}: $f"
+
+  if [[ "$delete_bad" == "1" ]]; then
+    if rm -f -- "$f"; then
+      echo "DELETE ${reason}: $f" >&2
+      log_line "DELETE ${reason}: $f"
+    else
+      echo "DELETE FAILED ${reason}: $f" >&2
+      log_line "DELETE FAILED ${reason}: $f"
+    fi
+  fi
+}
+
+is_good_file() {
+  local f="$1"
+  local delete_bad="${2:-0}"
+  local ext head5
+
+  [[ -f "$f" ]] || return 1
+
+  if [[ ! -s "$f" ]]; then
+    bad_file "empty file" "$f" "$delete_bad"
+    return 1
+  fi
+
+  if ! is_supported_input "$f"; then
+    bad_file "unsupported extension" "$f" "$delete_bad"
+    return 1
+  fi
+
+  ext="$(ext_lower "$f")"
+
+  case "$ext" in
+    txt|md|py|log|csv|tsv|json)
+      return 0
+      ;;
+
+    pdf)
+      head5="$(head -c 5 "$f" 2>/dev/null || true)"
+      if [[ "$head5" == "%PDF-" ]]; then
+        return 0
+      fi
+      bad_file "bad PDF header" "$f" "$delete_bad"
+      return 1
+      ;;
+
+    docx)
+      if unzip -t "$f" >/dev/null 2>&1; then
+        return 0
+      fi
+      bad_file "bad DOCX zip" "$f" "$delete_bad"
+      return 1
+      ;;
+
+    jpg|jpeg|png|webp)
+      return 0
+      ;;
+  esac
+
+  bad_file "unsupported file" "$f" "$delete_bad"
+  return 1
+}
+
+out_dir_for() {
+  local first="$1"
+  local d
+
+  if [[ -d "$first" ]]; then
+    d="$first/asx-merge-sub"
+  else
+    d="$(dirname "$first")/asx-merge-sub"
+  fi
+
+  mkdir -p "$d"
+  printf '%s\n' "$d"
+}
+
+scan_folder_to_files() {
+  local folder="$1"
+  local recursive="$2"
+  local delete_bad="$3"
+  local found
+
+  if [[ "$recursive" == "1" ]]; then
+    while IFS= read -r -d '' found; do
+      if path_is_excluded "$found"; then
+        continue
+      fi
+
+      if is_good_file "$found" "$delete_bad"; then
+        printf '%s\0' "$found"
+      fi
+    done < <(
+      find "$folder" \
+        \( -path '*/node_modules' -o -path '*/.git' -o -path '*/venv' -o -path '*/.venv' -o -path '*/__pycache__' -o -path '*/dist' -o -path '*/build' -o -path '*/asx-merge-sub' \) -prune -o \
+        -type f \( \
+          -iname '*.pdf' -o \
+          -iname '*.txt' -o \
+          -iname '*.md' -o \
+          -iname '*.py' -o \
+          -iname '*.log' -o \
+          -iname '*.csv' -o \
+          -iname '*.tsv' -o \
+          -iname '*.docx' -o \
+          -iname '*.json' -o \
+          -iname '*.jpg' -o \
+          -iname '*.jpeg' -o \
+          -iname '*.png' -o \
+          -iname '*.webp' \
+        \) -print0 | sort -z
+    )
+  else
+    while IFS= read -r -d '' found; do
+      if path_is_excluded "$found"; then
+        continue
+      fi
+
+      if is_good_file "$found" "$delete_bad"; then
+        printf '%s\0' "$found"
+      fi
+    done < <(
+      find "$folder" -maxdepth 1 \
+        -type f \( \
+          -iname '*.pdf' -o \
+          -iname '*.txt' -o \
+          -iname '*.md' -o \
+          -iname '*.py' -o \
+          -iname '*.log' -o \
+          -iname '*.csv' -o \
+          -iname '*.tsv' -o \
+          -iname '*.docx' -o \
+          -iname '*.json' -o \
+          -iname '*.jpg' -o \
+          -iname '*.jpeg' -o \
+          -iname '*.png' -o \
+          -iname '*.webp' \
+        \) -print0 | sort -z
+    )
+  fi
+}
+
+resolve_inputs_to_merge_files() {
+  local recursive="$1"
+  local delete_bad="$2"
+  shift 2
+  local input
+
+  for input in "$@"; do
+    if [[ -f "$input" ]]; then
+      if path_is_excluded "$input"; then
+        log_line "EXCLUDE skipped file: $input"
+        continue
+      fi
+
+      if is_good_file "$input" "$delete_bad"; then
+        printf '%s\0' "$input"
+      fi
+
+    elif [[ -d "$input" ]]; then
+      if path_is_excluded "$input"; then
+        log_line "EXCLUDE skipped directory: $input"
+        continue
+      fi
+
+      scan_folder_to_files "$input" "$recursive" "$delete_bad"
+
+    else
+      echo "Skipping missing path: $input" >&2
+      log_line "SKIP missing path: $input"
+    fi
+  done
+}
+
+extract_text() {
+  local src="$1"
+  local ext
+  ext="$(ext_lower "$src")"
+
+  case "$ext" in
+    txt|md|py|log|csv|tsv)
+      cat "$src"
+      ;;
+
+    json)
+      jq . "$src" 2>/dev/null || cat "$src"
+      ;;
+
+    pdf)
+      need_cmd pdftotext
+      pdftotext -layout -enc UTF-8 "$src" - 2>/dev/null || echo "[PDF text extraction failed: $src]"
+      ;;
+
+    docx)
+      need_cmd pandoc
+      pandoc "$src" -t plain 2>/dev/null || echo "[DOCX text extraction failed: $src]"
+      ;;
+
+    jpg|jpeg|png|webp)
+      echo "[IMAGE FILE: $src]"
+      ;;
+
+    *)
+      echo "[UNSUPPORTED FILE: $src]"
+      ;;
+  esac
+}
+
+text_to_pdf() {
+  local txt="$1"
+  local out="$2"
+
+  python3 - "$txt" "$out" <<'TEXTTOPDF_PY'
+import sys, os, textwrap
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
+from reportlab.lib.units import inch
+
+txt_path, out_path = sys.argv[1], sys.argv[2]
+
+with open(txt_path, "r", encoding="utf-8", errors="replace") as f:
+    raw = f.read()
+
+c = canvas.Canvas(out_path, pagesize=letter, pageCompression=1)
+width, height = letter
+left = 0.55 * inch
+top = height - 0.55 * inch
+bottom = 0.55 * inch
+font = "Courier"
+font_size = 8
+leading = 9.5
+max_chars = 105
+
+c.setTitle(os.path.basename(out_path))
+c.setAuthor("asx-merge")
+c.setFont(font, font_size)
+
+y = top
+
+for original_line in raw.splitlines():
+    chunks = textwrap.wrap(
+        original_line.expandtabs(4),
+        width=max_chars,
+        replace_whitespace=False,
+        drop_whitespace=False
+    ) or [""]
+
+    for line in chunks:
+        if y < bottom:
+            c.showPage()
+            c.setFont(font, font_size)
+            y = top
+        c.drawString(left, y, line[:max_chars])
+        y -= leading
+
+c.save()
+TEXTTOPDF_PY
+}
+
+image_to_pdf() {
+  local img="$1"
+  local out="$2"
+
+  python3 - "$img" "$out" <<'IMGTOPDF_PY'
+import sys, os, warnings
+from PIL import Image
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
+from reportlab.lib.units import inch
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+img_path, out_path = sys.argv[1], sys.argv[2]
+page_w, page_h = letter
+margin = 0.5 * inch
+box_w = page_w - 2 * margin
+box_h = page_h - 2 * margin
+
+im = Image.open(img_path)
+im = im.convert("RGBA").convert("RGB")
+
+tmp_img = out_path + ".jpg"
+im.save(tmp_img, "JPEG", quality=90)
+
+iw, ih = im.size
+scale = min(box_w / iw, box_h / ih)
+draw_w = iw * scale
+draw_h = ih * scale
+x = (page_w - draw_w) / 2
+y = (page_h - draw_h) / 2
+
+c = canvas.Canvas(out_path, pagesize=letter, pageCompression=1)
+c.setTitle(os.path.basename(out_path))
+c.setAuthor("asx-merge")
+c.drawImage(tmp_img, x, y, width=draw_w, height=draw_h)
+c.save()
+
+try:
+    os.remove(tmp_img)
+except OSError:
+    pass
+IMGTOPDF_PY
+}
+
+docx_to_pdf() {
+  local src="$1"
+  local tmpdir="$2"
+  local outpdf="$3"
+  local lo base noext generated
+
+  if command -v libreoffice >/dev/null 2>&1; then
+    lo="libreoffice"
+  elif command -v soffice >/dev/null 2>&1; then
+    lo="soffice"
+  else
+    die "Missing LibreOffice command: libreoffice or soffice"
+  fi
+
+  base="$(basename "$src")"
+  noext="${base%.*}"
+
+  "$lo" --headless --convert-to pdf --outdir "$tmpdir" "$src" >/dev/null 2>&1 || return 1
+
+  generated="$tmpdir/$noext.pdf"
+  [[ -f "$generated" ]] || return 1
+
+  mv "$generated" "$outpdf"
+}
+
+build_text_bundle() {
+  local mode="$1"
+  local out="$2"
+  shift 2
+  local src base
+
+  : > "$out"
+
+  for src in "$@"; do
+    base="$(basename "$src")"
+
+    if [[ "$mode" == "md" ]]; then
+      {
+        echo "# $base"
+        echo
+        echo '```'
+        extract_text "$src"
+        echo '```'
+        echo
+      } >> "$out"
+    else
+      {
+        echo "============================================================"
+        echo "FILE: $base"
+        echo "PATH: $src"
+        echo "============================================================"
+        extract_text "$src"
+        echo
+        echo
+      } >> "$out"
+    fi
+  done
+}
+
+merge_to_pdf() {
+  local out="$1"
+  shift
+  local tmpdir src ext n part txt rc
+  tmpdir="$(mktemp -d)"
+  n=0
+
+  for src in "$@"; do
+    n=$((n + 1))
+    ext="$(ext_lower "$src")"
+    part="$tmpdir/part_$(printf '%05d' "$n").pdf"
+
+    case "$ext" in
+      pdf)
+        cp "$src" "$part"
+        ;;
+
+      jpg|jpeg|png|webp)
+        image_to_pdf "$src" "$part" || echo "SKIP image conversion failed: $src" >&2
+        ;;
+
+      txt|md|py|log|csv|tsv|json)
+        txt="$tmpdir/part_$(printf '%05d' "$n").txt"
+        {
+          echo "FILE: $(basename "$src")"
+          echo "PATH: $src"
+          echo
+          extract_text "$src"
+        } > "$txt"
+        text_to_pdf "$txt" "$part" || echo "SKIP text PDF conversion failed: $src" >&2
+        ;;
+
+      docx)
+        docx_to_pdf "$src" "$tmpdir" "$part" || echo "SKIP DOCX conversion failed: $src" >&2
+        ;;
+
+      *)
+        echo "SKIP unsupported PDF merge input: $src" >&2
+        ;;
+    esac
+  done
+
+  python3 - "$out" "$tmpdir" <<'MERGEPDF_PY'
+import sys, pathlib
+from pypdf import PdfReader, PdfWriter
+
+out = sys.argv[1]
+tmpdir = pathlib.Path(sys.argv[2])
+writer = PdfWriter()
+added_pages = 0
+skipped = []
+
+for part in sorted(tmpdir.glob("part_*.pdf")):
+    try:
+        if not part.exists() or part.stat().st_size == 0:
+            skipped.append(f"{part.name}: empty")
+            continue
+
+        reader = PdfReader(str(part), strict=False)
+
+        for page in reader.pages:
+            writer.add_page(page)
+            added_pages += 1
+
+    except Exception as exc:
+        skipped.append(f"{part.name}: {exc}")
+
+if added_pages == 0:
+    print("ERROR: no readable PDF pages were produced.", file=sys.stderr)
+    for item in skipped:
+        print(f"SKIPPED: {item}", file=sys.stderr)
+    sys.exit(1)
+
+with open(out, "wb") as f:
+    writer.write(f)
+
+for item in skipped:
+    print(f"SKIPPED: {item}", file=sys.stderr)
+MERGEPDF_PY
+
+  rc=$?
+  rm -rf "$tmpdir"
+  return "$rc"
+}
+
+merge_to_json() {
+  local out="$1"
+  shift
+
+  python3 - "$out" "$@" <<'MERGEJSON_PY'
+import sys, json, subprocess, pathlib
+
+out = sys.argv[1]
+files = sys.argv[2:]
+records = []
+
+def ext(path):
+    return pathlib.Path(path).suffix.lower().lstrip(".")
+
+for path in files:
+    e = ext(path)
+    content = ""
+
+    try:
+        if e in {"txt", "md", "py", "log", "csv", "tsv", "json"}:
+            content = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+            if e == "json":
+                try:
+                    content = json.dumps(json.loads(content), ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+
+        elif e == "pdf":
+            p = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", path, "-"], capture_output=True, text=True)
+            content = p.stdout if p.returncode == 0 else "[PDF text extraction failed]"
+
+        elif e == "docx":
+            p = subprocess.run(["pandoc", path, "-t", "plain"], capture_output=True, text=True)
+            content = p.stdout if p.returncode == 0 else "[DOCX text extraction failed]"
+
+        elif e in {"jpg", "jpeg", "png", "webp"}:
+            content = "[IMAGE FILE: text not extracted; OCR not included]"
+
+        else:
+            content = "[UNSUPPORTED]"
+
+    except Exception as ex:
+        content = f"[EXTRACTION ERROR: {ex}]"
+
+    records.append({
+        "filename": pathlib.Path(path).name,
+        "path": path,
+        "extension": e,
+        "content": content
+    })
+
+pathlib.Path(out).write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+MERGEJSON_PY
+}
+
+explain_not_enough_files() {
+  local outtype="$1"
+  local recursive="$2"
+  local resolved_count="$3"
+  shift 3
+  local x
+  local folder_count=0
+  local file_count=0
+  local missing_count=0
+
+  echo "At least two mergeable files are necessary for a merge."
+  echo
+  echo "What happened:"
+  echo "  Output type requested : $outtype"
+  echo "  Recursive mode        : $recursive"
+  echo "  Mergeable files found : $resolved_count"
+  echo
+  echo "Resolved input path(s):"
+
+  for x in "$@"; do
+    echo "  - $x"
+
+    if [[ -d "$x" ]]; then
+      folder_count=$((folder_count + 1))
+    elif [[ -f "$x" ]]; then
+      file_count=$((file_count + 1))
+    else
+      missing_count=$((missing_count + 1))
+    fi
+  done
+
+  echo
+  echo "Input classification:"
+  echo "  Folders : $folder_count"
+  echo "  Files   : $file_count"
+  echo "  Missing : $missing_count"
+  echo
+
+  if [[ "$folder_count" -gt 0 ]]; then
+    echo "Folder rule:"
+    echo "  A single folder is valid input."
+    echo "  asx-merge does not require two folders."
+    echo "  It scans folder input and requires at least two supported files inside it."
+    echo
+  fi
+
+  echo "Supported input extensions:"
+  echo "  pdf, txt, md, py, log, csv, tsv, docx, json, jpg, jpeg, png, webp"
+  echo
+  echo "Example:"
+  echo "  asx-merge pdf 'sample1.txt' 'sample2.txt'"
+}
+
+main() {
+  local recursive=0
+  local delete_bad=0
+  local outtype=""
+  local outfile=""
+  local outdir=""
+  local first_input=""
+  local raw_inputs=()
+  local repaired_inputs=()
+  local merge_files=()
+  local unique_files=()
+  local arg x key tmpmd
+
+  if [[ $# -eq 0 ]]; then
+    show_help
+    exit 0
+  fi
+
+  case "${1:-}" in
+    --help|-h|-list|list)
+      show_help
+      exit 0
+      ;;
+  esac
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -r|--recursive)
+        recursive=1
+        shift
+        ;;
+
+      -d|--delete-bad|--delete)
+        delete_bad=1
+        shift
+        ;;
+
+      -e|--exclude)
+        shift
+        [[ $# -gt 0 ]] || die "Missing value after -e / --exclude"
+        add_excludes "$1"
+        shift
+        ;;
+
+      -e=*|--exclude=*)
+        add_excludes "${1#*=}"
+        shift
+        ;;
+
+      pdf|txt|md|docx|json)
+        if [[ -z "$outtype" ]]; then
+          outtype="$1"
+        else
+          raw_inputs+=("$1")
+        fi
+        shift
+        ;;
+
+      *)
+        raw_inputs+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$outtype" ]]; then
+    outtype="pdf"
+    echo "No output type given. Defaulting to: pdf"
+  fi
+
+  [[ "${#raw_inputs[@]}" -gt 0 ]] || die "Missing files or folder."
+
+  # raw_inputs[] -> repaired_inputs[]
+  mapfile -t repaired_inputs < <(repair_split_paths "${raw_inputs[@]}")
+
+  [[ "${#repaired_inputs[@]}" -gt 0 ]] || die "No usable input paths after path repair."
+
+  first_input="${repaired_inputs[0]}"
+  outdir="$(out_dir_for "$first_input")"
+
+  # repaired_inputs[] -> merge_files[]
+  while IFS= read -r -d '' arg; do
+    merge_files+=("$arg")
+  done < <(resolve_inputs_to_merge_files "$recursive" "$delete_bad" "${repaired_inputs[@]}")
+
+  # Deduplicate by canonical path.
+  declare -A seen=()
+
+  for x in "${merge_files[@]}"; do
+    key="$(canonical_path "$x")"
+
+    if [[ -z "${seen[$key]+x}" ]]; then
+      unique_files+=("$x")
+      seen["$key"]=1
+    else
+      log_line "DEDUP skipped duplicate input: $x"
+    fi
+  done
+
+  merge_files=("${unique_files[@]}")
+
+  if [[ "${#merge_files[@]}" -lt 2 ]]; then
+    explain_not_enough_files "$outtype" "$recursive" "${#merge_files[@]}" "${repaired_inputs[@]}"
+    log_line "REFUSED merge | OUTTYPE=$outtype | VALID_COUNT=${#merge_files[@]} | RECURSIVE=$recursive | INPUTS=${repaired_inputs[*]}"
+    exit 1
+  fi
+
+  outfile="$outdir/asx-merge_merged.$outtype"
+
+  echo "Output folder: $outdir"
+  echo "Output file  : $outfile"
+
+  rm -f "$outfile"
+
+  case "$outtype" in
+    pdf)
+      merge_to_pdf "$outfile" "${merge_files[@]}" || die "PDF merge failed"
+      ;;
+
+    txt)
+      build_text_bundle txt "$outfile" "${merge_files[@]}"
+      ;;
+
+    md)
+      build_text_bundle md "$outfile" "${merge_files[@]}"
+      ;;
+
+    docx)
+      need_cmd pandoc
+      tmpmd="$(mktemp)"
+      build_text_bundle md "$tmpmd" "${merge_files[@]}"
+      pandoc "$tmpmd" -o "$outfile" || {
+        rm -f "$tmpmd"
+        die "pandoc DOCX merge failed"
+      }
+      rm -f "$tmpmd"
+      ;;
+
+    json)
+      merge_to_json "$outfile" "${merge_files[@]}"
+      ;;
+
+    *)
+      die "Unsupported output type: $outtype"
+      ;;
+  esac
+
+  [[ -s "$outfile" ]] || die "Output file was not created or is empty: $outfile"
+
+  echo "DONE: $outfile"
+  echo "Merged files: ${#merge_files[@]}"
+  log_line "MERGE | OUTTYPE=$outtype | COUNT=${#merge_files[@]} | OUT=$outfile"
+}
+
+write_info
+main "$@"

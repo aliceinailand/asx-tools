@@ -1,0 +1,708 @@
+#!/usr/bin/env bash
+set -u
+IFS=$'\n\t'
+
+BASE="${ASX_TOOLS_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/asx-tools}"
+LOG="$BASE/asx-comp_command_log.txt"
+INFO="$BASE/cmdline_info.txt"
+
+mkdir -p "$BASE"
+
+timestamp() { date '+%Y-%m-%d %H:%M:%S %Z'; }
+
+log_line() {
+  printf '[%s] %s\n' "$(timestamp)" "$*" >> "$LOG"
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  log_line "ERROR: $*"
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+clean_path() {
+  python3 - "$1" <<'PY'
+import sys, urllib.parse
+s = sys.argv[1].strip()
+
+if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+    s = s[1:-1]
+
+if s.startswith("file://"):
+    parsed = urllib.parse.urlparse(s)
+    s = urllib.parse.unquote(parsed.path)
+
+s = urllib.parse.unquote(s)
+print(s)
+PY
+}
+
+ext_lower() {
+  local f="${1##*.}"
+  printf '%s\n' "${f,,}"
+}
+
+out_dir_for() {
+  local src="$1"
+  local d
+  d="$(dirname "$src")/asx-comp-sub"
+  mkdir -p "$d"
+  printf '%s\n' "$d"
+}
+
+unique_out() {
+  local wanted="$1"
+  local dir base ext stem n candidate
+
+    dir="$(dirname "$wanted")"
+    base="$(basename "$wanted")"
+
+    if [[ "$base" == *.* ]]; then
+       stem="${base%.*}"
+       ext=".${base##*.}"
+    else
+       stem="$base"
+       ext=""
+    fi
+
+    candidate="$wanted"
+    n=1
+    while [[ -e "$candidate" ]]; do
+      candidate="$dir/${stem}_${n}${ext}"
+      n=$((n + 1))
+    done
+
+    printf '%s\n' "$candidate"
+}
+
+size_report() {
+  local in="$1"
+  local out="$2"
+
+  python3 - "$in" "$out" <<'PY'
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+a = os.path.getsize(src)
+b = os.path.getsize(dst)
+if a <= 0:
+    print("Size report unavailable.")
+else:
+    saved = a - b
+    pct = (saved / a) * 100
+    print(f"Original : {a:,} bytes")
+    print(f"Output   : {b:,} bytes")
+    print(f"Reduced : {saved:,} bytes ({pct:.2f}%)")
+PY
+}
+
+show_help() {
+  cat <<'HELP'
+asx-comp = Alison Scorpion file compressor
+
+Usage:
+  asx-comp [options] [file|directory]
+  asx-comp --help
+  asx-comp -list
+
+Options:
+  -s 1, --system 1, --system=1, s=1       Low compression
+  -s 2, --system 2, --system=2, s=2       Medium compression DEFAULT
+  -s 3, --system 3, --system=3, s=3       High compression
+  -t, --textonly                          PDF only: rebuild as text-only PDF
+  -r, --recursive                         Directory mode: include subdirectories
+
+Supported input:
+  PDF, DOCX, TXT, JSON, JPG, JPEG, PNG, WEBP, MP4, MP3
+
+Output:
+  asx-comp always creates/uses a folder named asx-comp-sub beside the source file.
+
+Examples:
+  asx-comp file.pdf
+  asx-comp -s 1 file.pdf
+  asx-comp -s 3 file.pdf
+  asx-comp -t file.pdf
+  asx-comp -r -s 3 "$HOME/Documents/Folder"
+  asx-comp --recursive --system=2 "$HOME/Documents/Folder"
+
+Compression levels:
+  1 = low/basic compression, preserves quality where possible
+  2 = medium/moderate compression, default
+  3 = high/aggressive compression, still human-readable/listenable/watchable
+
+PDF text-only:
+  -t / --textonly only works on PDFs.
+  It removes images by extracting text and rebuilding a compact text PDF.
+  It works best on PDFs that already contain selectable text.
+HELP
+}
+
+write_info() {
+  touch "$INFO"
+
+  if ! grep -q "File compressor:" "$INFO" 2>/dev/null; then
+    cat >> "$INFO" <<'INFO_EOF'
+
+File compressor:
+  asx-comp [options] [file|directory]
+
+Compressor help:
+  asx-comp --help
+  asx-comp -list
+
+Compression levels:
+  asx-comp -s 1 "/path/to/file"         Low compression
+  asx-comp -s 2 "/path/to/file"         Medium compression
+  asx-comp -s 3 "/path/to/file"         High compression
+
+Recursive directory compression:
+  asx-comp -r -s 2 "/path/to/folder"
+
+PDF text-only compression:
+  asx-comp -t "/path/to/file.pdf"
+Output folder:
+  asx-comp-sub
+
+Logs:
+  $BASE/asx-comp_command_log.txt
+
+Program file:
+  /usr/local/bin/asx-comp
+
+Scope rule:
+  asx-comp performs compression only.
+  asx-conv performs conversion only.
+  asx-dedupe performs deduplication only.
+  asx-merge performs merging only.
+  asx-split performs splitting only.
+  asx-chunk performs chunking only.
+INFO_EOF
+  fi
+}
+
+pdf_lossless() {
+  local src="$1" outdir out base
+  need_cmd qpdf
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_asx-comp_s1.pdf")"
+
+    qpdf \
+      --stream-data=compress \
+      --object-streams=generate \
+      --recompress-flate \
+      --compression-level=9 \
+      "$src" "$out" || die "qpdf failed: $src"
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "pdf_s1_lossless | IN=$src | OUT=$out"
+}
+
+pdf_ghostscript() {
+  local src="$1" level="$2" outdir out base color_res gray_res mono_res color_strategy extra_gray
+  need_cmd gs
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_asx-comp_s${level}.pdf")"
+
+    if [[ "$level" == "2" ]]; then
+       color_res=150
+       gray_res=150
+       mono_res=200
+       extra_gray=()
+    else
+       color_res=96
+       gray_res=96
+       mono_res=150
+       extra_gray=(-sColorConversionStrategy=Gray -dProcessColorModel=/DeviceGray)
+    fi
+
+    gs -q -dNOPAUSE -dBATCH -dSAFER \
+      -sDEVICE=pdfwrite \
+      -dCompatibilityLevel=1.5 \
+      -dDetectDuplicateImages=true \
+      -dCompressFonts=true \
+      -dSubsetFonts=true \
+      -dDownsampleColorImages=true \
+      -dDownsampleGrayImages=true \
+      -dDownsampleMonoImages=true \
+      -dColorImageResolution="$color_res" \
+      -dGrayImageResolution="$gray_res" \
+      -dMonoImageResolution="$mono_res" \
+      "${extra_gray[@]}" \
+      -sOutputFile="$out" \
+      "$src" || die "Ghostscript failed: $src"
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "pdf_s${level}_ghostscript | IN=$src | OUT=$out"
+}
+
+pdf_textonly() {
+  local src="$1" outdir out base tmp txt
+  need_cmd pdftotext
+  need_cmd python3
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_textonly.pdf")"
+    tmp="$(mktemp -d)"
+    txt="$tmp/extracted.txt"
+
+    pdftotext -layout -enc UTF-8 "$src" "$txt" || {
+      rm -rf "$tmp"
+      die "pdftotext failed: $src"
+    }
+
+  if [[ ! -s "$txt" ]]; then
+     rm -rf "$tmp"
+     die "No extractable text found. This PDF may be scanned/image-only and needs OCR before text-only
+compression."
+  fi
+
+  python3 - "$txt" "$out" <<'PY'
+import sys, os, textwrap
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
+from reportlab.lib.units import inch
+
+txt_path, out_path = sys.argv[1], sys.argv[2]
+
+with open(txt_path, "r", encoding="utf-8", errors="replace") as f:
+    raw = f.read()
+
+c = canvas.Canvas(out_path, pagesize=letter, pageCompression=1)
+width, height = letter
+
+left = 0.42 * inch
+top = height - 0.42 * inch
+bottom = 0.42 * inch
+
+font = "Courier"
+font_size = 7.2
+leading = 8.4
+max_chars = 122
+
+c.setTitle(os.path.basename(out_path))
+c.setAuthor("asx-comp textonly")
+c.setFont(font, font_size)
+
+y = top
+
+for original_line in raw.splitlines():
+    if original_line.strip() == "":
+        y -= leading
+        if y < bottom:
+            c.showPage()
+            c.setFont(font, font_size)
+            y = top
+        continue
+
+     chunks = textwrap.wrap(
+         original_line.expandtabs(4),
+         width=max_chars,
+         replace_whitespace=False,
+         drop_whitespace=False
+     ) or [""]
+
+     for line in chunks:
+         if y < bottom:
+             c.showPage()
+              c.setFont(font, font_size)
+              y = top
+          c.drawString(left, y, line[:max_chars])
+          y -= leading
+
+c.save()
+PY
+
+    rm -rf "$tmp"
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "pdf_textonly | IN=$src | OUT=$out"
+}
+
+compress_jpg_to() {
+  local src="$1" out="$2" level="$3" q
+  need_cmd jpegoptim
+
+    case "$level" in
+      1) q=92 ;;
+      2) q=82 ;;
+      3) q=65 ;;
+    esac
+
+    cp "$src" "$out"
+    jpegoptim --strip-all --max="$q" "$out" >/dev/null || die "jpegoptim failed: $src"
+}
+
+compress_png_to() {
+  local src="$1" out="$2" level="$3" tmp
+  need_cmd optipng
+
+    tmp="$(mktemp --suffix=.png)"
+
+  if [[ "$level" == "1" ]]; then
+     cp "$src" "$out"
+     optipng -quiet -o2 "$out" || true
+  elif [[ "$level" == "2" ]]; then
+     if command -v pngquant >/dev/null 2>&1; then
+        pngquant --force --quality=55-85 --output "$tmp" "$src" >/dev/null 2>&1 && cp "$tmp" "$out" || cp
+"$src" "$out"
+     else
+        cp "$src" "$out"
+     fi
+     optipng -quiet -o5 "$out" || true
+  else
+     if command -v pngquant >/dev/null 2>&1; then
+        pngquant --force --quality=35-70 --output "$tmp" "$src" >/dev/null 2>&1 && cp "$tmp" "$out" || cp
+"$src" "$out"
+     else
+        cp "$src" "$out"
+     fi
+     optipng -quiet -o7 "$out" || true
+  fi
+
+    rm -f "$tmp"
+}
+
+compress_webp_to() {
+  local src="$1" out="$2" level="$3" q
+  need_cmd cwebp
+
+    case "$level" in
+      1) q=90 ;;
+      2) q=75 ;;
+      3) q=55 ;;
+    esac
+
+    cwebp -quiet -q "$q" -m 6 "$src" -o "$out" || die "cwebp failed: $src"
+}
+
+compress_image_file() {
+  local src="$1" level="$2" ext outdir out base
+  ext="$(ext_lower "$src")"
+  outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_asx-comp_s${level}.${ext}")"
+
+    case "$ext" in
+      jpg|jpeg) compress_jpg_to "$src" "$out" "$level" ;;
+      png) compress_png_to "$src" "$out" "$level" ;;
+      webp) compress_webp_to "$src" "$out" "$level" ;;
+      *) die "Unsupported image type: $src" ;;
+    esac
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "image_s${level} | IN=$src | OUT=$out"
+}
+
+compress_media_inplace() {
+  local f="$1" level="$2" ext tmp
+  ext="$(ext_lower "$f")"
+  tmp="$(mktemp --suffix=".$ext")"
+
+    case "$ext" in
+      jpg|jpeg) compress_jpg_to "$f" "$tmp" "$level" && mv "$tmp" "$f" ;;
+      png) compress_png_to "$f" "$tmp" "$level" && mv "$tmp" "$f" ;;
+      webp) compress_webp_to "$f" "$tmp" "$level" && mv "$tmp" "$f" ;;
+      *) rm -f "$tmp" ;;
+    esac
+}
+
+compress_docx() {
+  local src="$1" level="$2" outdir out base tmp
+  need_cmd unzip
+  need_cmd zip
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_asx-comp_s${level}.docx")"
+    tmp="$(mktemp -d)"
+
+    unzip -q "$src" -d "$tmp/docx" || {
+      rm -rf "$tmp"
+      die "Could not unzip DOCX: $src"
+    }
+
+  if [[ "$level" != "1" ]]; then
+     find "$tmp/docx/word/media" -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname
+'*.webp' \) -print0 2>/dev/null |
+       while IFS= read -r -d '' img; do
+         compress_media_inplace "$img" "$level" || true
+       done
+  fi
+
+    (
+      cd "$tmp/docx" || exit 1
+      zip -X -9 -q -r "$out" .
+    ) || {
+      rm -rf "$tmp"
+      die "Could not recompress DOCX: $src"
+    }
+
+    rm -rf "$tmp"
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "docx_s${level} | IN=$src | OUT=$out"
+}
+
+compress_json() {
+  local src="$1" level="$2" outdir out base
+  need_cmd jq
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+
+    if [[ "$level" == "3" ]]; then
+      need_cmd gzip
+      out="$(unique_out "$outdir/${base}_asx-comp_s3.json.gz")"
+       jq -c . "$src" | gzip -9 -c > "$out" || die "JSON gzip failed: $src"
+    else
+       out="$(unique_out "$outdir/${base}_asx-comp_s${level}.json")"
+       jq -c . "$src" > "$out" || die "JSON minify failed: $src"
+    fi
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "json_s${level} | IN=$src | OUT=$out"
+}
+
+compress_txt() {
+  local src="$1" level="$2" outdir out base
+  need_cmd gzip
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "$src")"
+
+    out="$(unique_out "$outdir/${base}_asx-comp_s${level}.gz")"
+    gzip -9 -c "$src" > "$out" || die "TXT gzip failed: $src"
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "txt_s${level}_gzip | IN=$src | OUT=$out"
+}
+
+compress_mp3() {
+  local src="$1" level="$2" outdir out base br
+  need_cmd ffmpeg
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_asx-comp_s${level}.mp3")"
+
+    case "$level" in
+      1) br="160k" ;;
+      2) br="96k" ;;
+      3) br="64k" ;;
+    esac
+
+  ffmpeg -y -hide_banner -i "$src" -vn -codec:a libmp3lame -b:a "$br" "$out" || die "MP3 compression
+failed: $src"
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "mp3_s${level} | IN=$src | OUT=$out"
+}
+
+compress_mp4() {
+  local src="$1" level="$2" outdir out base crf preset abr vf_args
+  need_cmd ffmpeg
+
+    outdir="$(out_dir_for "$src")"
+    base="$(basename "${src%.*}")"
+    out="$(unique_out "$outdir/${base}_asx-comp_s${level}.mp4")"
+
+    case "$level" in
+      1)
+         crf=23
+         preset="medium"
+         abr="128k"
+         vf_args=()
+         ;;
+      2)
+         crf=28
+         preset="medium"
+         abr="96k"
+         vf_args=()
+         ;;
+      3)
+         crf=34
+         preset="slow"
+         abr="64k"
+         vf_args=(-vf "scale='min(1280,iw)':-2")
+         ;;
+    esac
+    ffmpeg -y -hide_banner -i "$src" \
+      "${vf_args[@]}" \
+      -c:v libx264 -preset "$preset" -crf "$crf" \
+      -c:a aac -b:a "$abr" \
+      -movflags +faststart \
+      "$out" || die "MP4 compression failed: $src"
+
+    echo "DONE: $out"
+    size_report "$src" "$out"
+    log_line "mp4_s${level} | IN=$src | OUT=$out"
+}
+
+compress_pdf() {
+  local src="$1" level="$2" textonly="$3"
+
+    if [[ "$textonly" == "1" ]]; then
+       pdf_textonly "$src"
+       return
+    fi
+
+    case "$level" in
+      1) pdf_lossless "$src" ;;
+      2|3) pdf_ghostscript "$src" "$level" ;;
+      *) die "Invalid compression system: $level" ;;
+    esac
+}
+
+compress_one() {
+  local src="$1" level="$2" textonly="$3" ext
+  src="$(clean_path "$src")"
+
+    [[ -f "$src" ]] || die "Not a file: $src"
+
+    if [[ "$src" == */asx-comp-sub/* ]]; then
+       echo "SKIP: already inside asx-comp-sub: $src"
+       return 0
+    fi
+
+    ext="$(ext_lower "$src")"
+
+    if [[ "$textonly" == "1" && "$ext" != "pdf" ]]; then
+       echo "SKIP: --textonly only applies to PDF: $src"
+       log_line "SKIP textonly_non_pdf | FILE=$src"
+       return 0
+    fi
+
+    case "$ext" in
+      pdf) compress_pdf "$src" "$level" "$textonly" ;;
+      docx) compress_docx "$src" "$level" ;;
+      json) compress_json "$src" "$level" ;;
+      txt) compress_txt "$src" "$level" ;;
+      jpg|jpeg|png|webp) compress_image_file "$src" "$level" ;;
+      mp3) compress_mp3 "$src" "$level" ;;
+      mp4) compress_mp4 "$src" "$level" ;;
+      *)
+         echo "SKIP: unsupported file type: $src"
+         log_line "SKIP unsupported | FILE=$src"
+         ;;
+    esac
+}
+
+process_dir() {
+  local dir="$1" level="$2" textonly="$3" recursive="$4"
+
+    [[ -d "$dir" ]] || die "Not a directory: $dir"
+
+    if [[ "$recursive" == "1" ]]; then
+      find "$dir" \
+        -path '*/asx-comp-sub' -prune -o \
+        -type f \( \
+          -iname '*.pdf' -o -iname '*.docx' -o -iname '*.txt' -o -iname '*.json' -o \
+          -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o \
+          -iname '*.mp4' -o -iname '*.mp3' \
+        \) -print0 |
+        while IFS= read -r -d '' f; do
+          echo "Processing: $f"
+          compress_one "$f" "$level" "$textonly" || true
+        done
+    else
+       find "$dir" -maxdepth 1 \
+         -path '*/asx-comp-sub' -prune -o \
+         -type f \( \
+           -iname '*.pdf' -o -iname '*.docx' -o -iname '*.txt' -o -iname '*.json' -o \
+           -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o \
+           -iname '*.mp4' -o -iname '*.mp3' \
+         \) -print0 |
+         while IFS= read -r -d '' f; do
+           echo "Processing: $f"
+           compress_one "$f" "$level" "$textonly" || true
+         done
+    fi
+}
+
+main() {
+  write_info
+
+    if [[ $# -eq 0 ]]; then
+       show_help
+       exit 0
+    fi
+
+    case "${1:-}" in
+      --help|-h|-list|list)
+         show_help
+         exit 0
+         ;;
+    esac
+
+    local level=2
+    local recursive=0
+    local textonly=0
+    local input=""
+
+    while [[ $# -gt 0 ]]; do
+      case "${1:-}" in
+         -r|--recursive)
+            recursive=1
+            shift
+            ;;
+         -t|--textonly)
+            textonly=1
+            shift
+            ;;
+         -s|--system)
+            shift
+            [[ $# -gt 0 ]] || die "Missing value after -s/--system"
+            level="$1"
+            shift
+            ;;
+         -s1|-s=1|--system=1|s=1)
+            level=1
+            shift
+            ;;
+         -s2|-s=2|--system=2|s=2)
+            level=2
+            shift
+            ;;
+         -s3|-s=3|--system=3|s=3)
+            level=3
+            shift
+            ;;
+         *)
+            input="$1"
+            shift
+            ;;
+      esac
+    done
+
+    [[ "$level" =~ ^[123]$ ]] || die "System must be 1, 2, or 3"
+    [[ -n "$input" ]] || die "Missing input file or directory"
+    input="$(clean_path "$input")"
+
+    log_line "COMMAND: asx-comp level=$level recursive=$recursive textonly=$textonly input=$input"
+
+    if [[ -d "$input" ]]; then
+       process_dir "$input" "$level" "$textonly" "$recursive"
+    elif [[ -f "$input" ]]; then
+       compress_one "$input" "$level" "$textonly"
+    else
+       die "Input not found: $input"
+    fi
+}
+
+main "$@"

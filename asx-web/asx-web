@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import requests
+from bs4 import BeautifulSoup
+
+VERSION = "0.5-research-harvest"
+DEFAULT_ROOT = Path.home() / "Downloads" / "asx-web-sub"
+UA = f"asx-web/{VERSION} (+local research acquire tool)"
+
+IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "svg", "bmp", "tif", "tiff", "avif"}
+DOC_EXTS = {"pdf", "doc", "docx", "txt", "md", "rtf", "csv", "json", "xml", "tex"}
+MEDIA_EXTS = {"mp3", "wav", "ogg", "mp4", "webm", "mov", "mkv"}
+TEXTISH = {"text/html", "application/xhtml+xml"}
+
+
+def eprint(*args):
+    print(*args, file=sys.stderr)
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def stamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def clean_arg(s):
+    if s is None:
+        return s
+    s = str(s).strip()
+    if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+        s = s[1:-1]
+    if s.startswith("file://"):
+        p = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(p.path)
+    return urllib.parse.unquote(s)
+
+
+def normalize_url(url, base=None):
+    url = clean_arg(url)
+    if not url:
+        return ""
+    if base:
+        url = urllib.parse.urljoin(base, url)
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+        return url
+    if url.startswith("github.com/") or url.startswith("www."):
+        return "https://" + url
+    if "." in url and not url.startswith("/"):
+        return "https://" + url
+    return url
+
+
+def strip_fragment(url):
+    p = urllib.parse.urlparse(url)
+    return urllib.parse.urlunparse((p.scheme, p.netloc, p.path, p.params, p.query, ""))
+
+
+def host(url):
+    return urllib.parse.urlparse(url).netloc.lower().removeprefix("www.")
+
+
+def same_site(a, b):
+    return host(a) == host(b)
+
+
+def safe_name(value, max_len=150):
+    value = str(value or "capture")
+    p = urllib.parse.urlparse(value)
+    if p.netloc:
+        value = p.netloc + p.path
+    value = urllib.parse.unquote(value).strip().strip("/")
+    value = re.sub(r"[^A-Za-z0-9._-]+", "_", value)
+    value = re.sub(r"_+", "_", value).strip("._-")
+    return (value[:max_len].strip("._-") or "capture")
+
+
+def url_ext(url):
+    path = urllib.parse.urlparse(url).path
+    name = Path(urllib.parse.unquote(path)).name
+    if "." not in name:
+        return ""
+    return name.rsplit(".", 1)[-1].lower()
+
+
+def kind_for_url(url):
+    ext = url_ext(url)
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in DOC_EXTS:
+        return "document"
+    if ext in MEDIA_EXTS:
+        return "media"
+    return "page_or_unknown"
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", errors="replace")
+
+
+def write_bytes(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def unique_path(path):
+    path = Path(path)
+    if not path.exists():
+        return path
+    stem = path.stem
+    suffix = path.suffix
+    for i in range(1, 10000):
+        p = path.with_name(f"{stem}_{i}{suffix}")
+        if not p.exists():
+            return p
+    return path.with_name(f"{stem}_{int(time.time())}{suffix}")
+
+
+def filename_from_response(url, response=None, fallback="download.bin"):
+    if response is not None:
+        cd = response.headers.get("content-disposition", "")
+        m = re.search(r"filename\*?=(?:UTF-8''|\"?)([^\";]+)", cd, re.I)
+        if m:
+            return safe_name(urllib.parse.unquote(m.group(1)), 120)
+    name = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
+    return safe_name(name or fallback, 120)
+
+
+def session_get(session, url, timeout, stream=False):
+    r = session.get(url, timeout=timeout, allow_redirects=True, stream=stream)
+    r.raise_for_status()
+    if not stream and not r.encoding:
+        r.encoding = r.apparent_encoding or "utf-8"
+    return r
+
+
+def session_head(session, url, timeout):
+    try:
+        r = session.head(url, timeout=timeout, allow_redirects=True)
+        if r.status_code in (403, 405, 500, 501) or not r.headers:
+            r.close()
+            return session.get(url, timeout=timeout, allow_redirects=True, stream=True)
+        return r
+    except Exception:
+        return session.get(url, timeout=timeout, allow_redirects=True, stream=True)
+
+
+def parse_srcset(srcset, base):
+    urls = []
+    if not srcset:
+        return urls
+    for part in srcset.split(","):
+        first = part.strip().split(" ")[0].strip()
+        if first:
+            urls.append(normalize_url(first, base))
+    return urls
+
+
+def extract_html(html, base_url):
+    soup = BeautifulSoup(html, "lxml")
+
+    title = ""
+    if soup.title:
+        title = " ".join(soup.title.get_text(" ", strip=True).split())
+
+    link_records = []
+    image_records = []
+
+    for a in soup.find_all("a", href=True):
+        href = a.get("href", "")
+        if href.startswith(("mailto:", "tel:", "javascript:", "#")):
+            continue
+        target = normalize_url(href, base_url)
+        text = " ".join(a.get_text(" ", strip=True).split())
+        link_records.append({
+            "source_url": base_url,
+            "source_title": title,
+            "anchor_text": text,
+            "target_url": target,
+            "target_url_nofrag": strip_fragment(target),
+            "target_host": host(target),
+            "kind": kind_for_url(target),
+            "extension": url_ext(target),
+        })
+
+    for img in soup.find_all("img"):
+        candidates = []
+        if img.get("src"):
+            candidates.append(normalize_url(img.get("src"), base_url))
+        candidates.extend(parse_srcset(img.get("srcset"), base_url))
+        alt = " ".join(img.get("alt", "").split())
+        for u in candidates:
+            image_records.append({
+                "source_url": base_url,
+                "source_title": title,
+                "alt_text": alt,
+                "target_url": u,
+                "target_url_nofrag": strip_fragment(u),
+                "target_host": host(u),
+                "kind": "image",
+                "extension": url_ext(u),
+            })
+
+    # Common metadata images.
+    for prop in ("og:image", "twitter:image"):
+        tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+        if tag and tag.get("content"):
+            u = normalize_url(tag.get("content"), base_url)
+            image_records.append({
+                "source_url": base_url,
+                "source_title": title,
+                "alt_text": prop,
+                "target_url": u,
+                "target_url_nofrag": strip_fragment(u),
+                "target_host": host(u),
+                "kind": "image",
+                "extension": url_ext(u),
+            })
+
+    for tag in soup(["script", "style", "noscript", "svg", "canvas"]):
+        tag.decompose()
+
+    plain = soup.get_text("\n", strip=True)
+    plain = re.sub(r"\n{3,}", "\n\n", plain)
+
+    md = []
+    if title:
+        md.extend([f"# {title}", ""])
+    md.extend([f"Source: {base_url}", ""])
+
+    for elem in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote", "pre"]):
+        text = " ".join(elem.get_text(" ", strip=True).split())
+        if not text:
+            continue
+        if elem.name == "h1":
+            md.extend([f"# {text}", ""])
+        elif elem.name == "h2":
+            md.extend([f"## {text}", ""])
+        elif elem.name == "h3":
+            md.extend([f"### {text}", ""])
+        elif elem.name == "h4":
+            md.extend([f"#### {text}", ""])
+        elif elem.name == "li":
+            md.append(f"- {text}")
+        elif elem.name == "blockquote":
+            md.extend([f"> {text}", ""])
+        elif elem.name == "pre":
+            md.extend(["```", elem.get_text("\n", strip=True), "```", ""])
+        else:
+            md.extend([text, ""])
+
+    return {
+        "title": title,
+        "plain": plain + "\n",
+        "markdown": "\n".join(md).strip() + "\n",
+        "links": dedupe_records(link_records, "target_url_nofrag"),
+        "images": dedupe_records(image_records, "target_url_nofrag"),
+    }
+
+
+def dedupe_records(records, key):
+    seen = set()
+    out = []
+    for rec in records:
+        val = rec.get(key)
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(rec)
+    return out
+
+
+def write_records_csv(path, records):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not records:
+        write_text(path, "")
+        return
+    fields = sorted({k for r in records for k in r.keys()})
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        for rec in records:
+            w.writerow(rec)
+
+
+def arxiv_pdf_candidates(url):
+    p = urllib.parse.urlparse(url)
+    h = p.netloc.lower().removeprefix("www.")
+    path = p.path.strip("/")
+
+    if h == "arxiv.org" and path.startswith("abs/"):
+        ident = path.split("abs/", 1)[1]
+        return [{
+            "source_url": url,
+            "anchor_text": "arXiv inferred PDF",
+            "target_url": f"https://arxiv.org/pdf/{ident}",
+            "target_url_nofrag": f"https://arxiv.org/pdf/{ident}",
+            "target_host": "arxiv.org",
+            "kind": "document",
+            "extension": "pdf",
+            "special": "arxiv_abs_to_pdf",
+        }]
+
+    if h == "ar5iv.labs.arxiv.org" and path.startswith("html/"):
+        ident = path.split("html/", 1)[1]
+        return [{
+            "source_url": url,
+            "anchor_text": "arXiv inferred PDF from ar5iv",
+            "target_url": f"https://arxiv.org/pdf/{ident}",
+            "target_url_nofrag": f"https://arxiv.org/pdf/{ident}",
+            "target_host": "arxiv.org",
+            "kind": "document",
+            "extension": "pdf",
+            "special": "ar5iv_html_to_arxiv_pdf",
+        }]
+
+    return []
+
+
+def github_api_headers():
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": UA,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def resolve_gitraw(session, url, timeout):
+    url = normalize_url(url)
+    p = urllib.parse.urlparse(url)
+
+    if p.netloc.lower() == "raw.githubusercontent.com":
+        return url
+
+    if p.netloc.lower() != "github.com":
+        raise ValueError("not a github.com URL")
+
+    parts = [x for x in p.path.strip("/").split("/") if x]
+    if len(parts) < 2:
+        raise ValueError("GitHub URL must include owner/repo")
+
+    owner, repo = parts[0], parts[1].removesuffix(".git")
+    rest = parts[2:]
+
+    if len(rest) >= 3 and rest[0] in {"blob", "raw"}:
+        branch = rest[1]
+        file_path = "/".join(rest[2:])
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{file_path}"
+
+    headers = github_api_headers()
+    branch = "main"
+
+    try:
+        api = f"https://api.github.com/repos/{owner}/{repo}"
+        r = session.get(api, headers=headers, timeout=timeout)
+        if r.ok:
+            branch = r.json().get("default_branch") or branch
+    except Exception:
+        pass
+
+    try:
+        api = f"https://api.github.com/repos/{owner}/{repo}/readme"
+        r = session.get(api, headers=headers, params={"ref": branch}, timeout=timeout)
+        if r.ok and r.json().get("download_url"):
+            return r.json()["download_url"]
+    except Exception:
+        pass
+
+    return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
+
+
+def wanted_by_args(url, args):
+    ext = url_ext(url)
+    if args.all_files:
+        return ext != ""
+    if args.images and ext in IMAGE_EXTS:
+        return True
+    if args.docs and ext in DOC_EXTS:
+        return True
+    if args.media and ext in MEDIA_EXTS:
+        return True
+    if args.download:
+        specs = {x.strip().lower().lstrip(".") for x in args.download.split(",") if x.strip()}
+        if "*" in specs or "*.*" in specs or "all" in specs:
+            return ext != ""
+        return ext in specs
+    return False
+
+
+def download_file(session, url, root, args, source=None, category=None):
+    ext = url_ext(url)
+    category = category or kind_for_url(url)
+    if category == "page_or_unknown":
+        category = "files"
+
+    if args.max_files is not None and args._download_count >= args.max_files:
+        return None
+
+    if args.verbose:
+        print(f"[asx-web] download: {url}")
+
+    r = session_get(session, url, args.timeout, stream=True)
+    data = r.content
+
+    # Reclassify by content type when URL extension is missing.
+    ctype = r.headers.get("content-type", "").split(";")[0].lower()
+    if not ext:
+        if ctype == "application/pdf":
+            ext = "pdf"
+            category = "document"
+        elif ctype.startswith("image/"):
+            ext = ctype.split("/", 1)[1].replace("jpeg", "jpg")
+            category = "image"
+
+    domain_dir = safe_name(host(r.url) or "local", 80)
+    outdir = Path(args._run_folder) / "downloads" / category / domain_dir
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    name = filename_from_response(r.url, r)
+    if ext and "." not in name:
+        name = f"{name}.{ext}"
+
+    target = unique_path(outdir / name)
+    write_bytes(target, data)
+
+    rec = {
+        "source_url": source or "",
+        "file_url": url,
+        "final_url": r.url,
+        "category": category,
+        "extension": ext,
+        "content_type": ctype,
+        "output_file": str(target),
+        "bytes": len(data),
+        "sha256": sha256_bytes(data),
+        "downloaded_at": now_iso(),
+    }
+
+    args._download_count += 1
+    args._download_manifest.append(rec)
+    return rec
+
+
+def capture_page(session, url, args):
+    started = time.time()
+    r = session_get(session, url, args.timeout, stream=False)
+    ctype = r.headers.get("content-type", "").split(";")[0].lower()
+
+    if ctype not in TEXTISH and "html" not in ctype and not r.text.lstrip().lower().startswith(("<html", "<!doctype html")):
+        rec = download_file(session, url, args._run_folder, args, category=kind_for_url(url))
+        return None, rec
+
+    data = extract_html(r.text, r.url)
+
+    folder = Path(args._run_folder)
+    write_text(folder / "page.html", r.text)
+    write_text(folder / "page.md", data["markdown"])
+    write_text(folder / "page.txt", data["plain"])
+    write_text(folder / "links.json", json.dumps(data["links"], indent=2, ensure_ascii=False) + "\n")
+    write_text(folder / "images.json", json.dumps(data["images"], indent=2, ensure_ascii=False) + "\n")
+    write_records_csv(folder / "links.csv", data["links"])
+    write_records_csv(folder / "images.csv", data["images"])
+
+    pdfs = [x for x in data["links"] if x.get("extension") == "pdf"]
+    write_text(folder / "pdf_links.txt", "\n".join(x["target_url"] for x in pdfs) + ("\n" if pdfs else ""))
+
+    meta = {
+        "tool": "asx-web",
+        "version": VERSION,
+        "mode": "capture",
+        "url": url,
+        "final_url": r.url,
+        "title": data["title"],
+        "content_type": ctype,
+        "status_code": r.status_code,
+        "links": len(data["links"]),
+        "images": len(data["images"]),
+        "pdf_links": len(pdfs),
+        "started": datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
+        "ended": now_iso(),
+        "duration_seconds": int(time.time() - started),
+        "output_folder": str(folder),
+        "sha256_page_md": sha256_bytes(data["markdown"].encode("utf-8", errors="replace")),
+    }
+    write_text(folder / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+
+    if args.links:
+        for rec in data["links"]:
+            print(rec["target_url"])
+
+    if args.pdfs:
+        for rec in pdfs:
+            print(rec["target_url"])
+
+    if args.stdout:
+        print(data["markdown"], end="")
+
+    return data, meta
+
+
+def harvest(session, seed_url, seed_data, args):
+    harvest_dir = Path(args._run_folder) / "harvest"
+    harvest_dir.mkdir(parents=True, exist_ok=True)
+
+    discovered = []
+    visited_pages = set()
+    visited_files = set()
+
+    initial = []
+    for rec in seed_data.get("links", []):
+        initial.append((rec["target_url"], rec, 1))
+    for rec in seed_data.get("images", []):
+        initial.append((rec["target_url"], rec, 1))
+
+    q = deque(initial)
+    inspected = 0
+
+    while q and inspected < args.max_pages:
+        target, parent_rec, depth = q.popleft()
+        target = strip_fragment(target)
+
+        if not target or target in visited_pages or target in visited_files:
+            continue
+        if args.same_site and not same_site(seed_url, target):
+            continue
+
+        ext = url_ext(target)
+
+        if wanted_by_args(target, args):
+            visited_files.add(target)
+            try:
+                rec = download_file(session, target, args._run_folder, args, source=parent_rec.get("source_url"), category=kind_for_url(target))
+                if rec:
+                    discovered.append({**parent_rec, "discovered_file": target, "download_status": "ok"})
+            except Exception as err:
+                discovered.append({**parent_rec, "discovered_file": target, "download_status": "error", "error": str(err)})
+            continue
+
+        # Special case: arXiv abstract pages should emit PDF candidate immediately.
+        for special in arxiv_pdf_candidates(target):
+            if wanted_by_args(special["target_url"], args):
+                try:
+                    download_file(session, special["target_url"], args._run_folder, args, source=target, category="document")
+                    discovered.append(special)
+                except Exception as err:
+                    special["download_status"] = "error"
+                    special["error"] = str(err)
+                    discovered.append(special)
+
+        if depth > args.depth:
+            continue
+
+        try:
+            h = session_head(session, target, args.timeout)
+            ctype = h.headers.get("content-type", "").split(";")[0].lower()
+
+            if ctype == "application/pdf" or ctype.startswith("image/"):
+                h.close()
+                if ctype == "application/pdf" and args.docs:
+                    download_file(session, target, args._run_folder, args, source=parent_rec.get("source_url"), category="document")
+                elif ctype.startswith("image/") and args.images:
+                    download_file(session, target, args._run_folder, args, source=parent_rec.get("source_url"), category="image")
+                continue
+
+            h.close()
+
+            if ctype not in TEXTISH and "html" not in ctype and ctype:
+                continue
+
+            if args.verbose:
+                print(f"[asx-web] inspect linked page depth={depth}: {target}")
+
+            visited_pages.add(target)
+            inspected += 1
+            r = session_get(session, target, args.timeout, stream=False)
+            page_data = extract_html(r.text, r.url)
+
+            page_folder = harvest_dir / safe_name(target, 120)
+            page_folder = unique_path(page_folder)
+            page_folder.mkdir(parents=True, exist_ok=True)
+
+            write_text(page_folder / "page.html", r.text)
+            write_text(page_folder / "page.md", page_data["markdown"])
+            write_records_csv(page_folder / "links.csv", page_data["links"])
+            write_records_csv(page_folder / "images.csv", page_data["images"])
+
+            page_candidates = []
+            page_candidates.extend(arxiv_pdf_candidates(r.url))
+            page_candidates.extend(page_data["links"])
+            page_candidates.extend(page_data["images"])
+
+            for child in page_candidates:
+                child_url = strip_fragment(child.get("target_url", ""))
+                if not child_url:
+                    continue
+                child_ext = url_ext(child_url)
+
+                if wanted_by_args(child_url, args):
+                    if child_url not in visited_files:
+                        visited_files.add(child_url)
+                        try:
+                            download_file(session, child_url, args._run_folder, args, source=r.url, category=kind_for_url(child_url))
+                            discovered.append({**child, "source_url": r.url, "download_status": "ok"})
+                        except Exception as err:
+                            discovered.append({**child, "source_url": r.url, "download_status": "error", "error": str(err)})
+                    continue
+
+                if args.depth > depth and child.get("kind") == "page_or_unknown":
+                    q.append((child_url, child, depth + 1))
+
+            if args.delay:
+                time.sleep(args.delay)
+
+        except Exception as err:
+            discovered.append({
+                "source_url": parent_rec.get("source_url", ""),
+                "anchor_text": parent_rec.get("anchor_text", ""),
+                "target_url": target,
+                "download_status": "inspect_error",
+                "error": str(err),
+            })
+
+    write_text(harvest_dir / "harvest_discovered.json", json.dumps(discovered, indent=2, ensure_ascii=False) + "\n")
+    write_records_csv(harvest_dir / "harvest_discovered.csv", discovered)
+
+    return discovered
+
+
+def process_gitraw(session, url, args):
+    raw = resolve_gitraw(session, url, args.timeout)
+    print(raw)
+    download_file(session, raw, args._run_folder, args, source=url, category="document")
+
+
+def show_help():
+    print(f"""asx-web {VERSION}
+
+Usage:
+  asx-web [options] URL [URL ...]
+  asx-web --research URL
+  asx-web -gitraw GITHUB_URL
+  asx-web -o=/path URL
+
+Default output:
+  ~/Downloads/asx-web-sub
+
+Core:
+  -o, --output DIR          Output root. Default: ~/Downloads/asx-web-sub
+  -v, --verbose             Show progress
+  --stdout                  Print extracted markdown
+  --links                   Print extracted links
+  --pdfs                    Print extracted PDF links
+  -h, --headers             Headers only
+  -gitraw, --gitraw         Convert GitHub repo/blob URL to raw file and download it
+
+Download / harvest:
+  --research                Capture page + images + docs + one-hop harvest
+  --harvest                 Inspect linked pages for downloadable files
+  --images                  Download image files: jpg/png/webp/gif/svg/etc.
+  --docs                    Download document files: pdf/doc/docx/txt/md/rtf/csv/json/xml/tex
+  --media                   Download media files: mp3/mp4/webm/etc.
+  -dl=EXTS                  Download specific extensions. Example: -dl=pdf,jpg,png
+  --all-files               Download all linked files that have extensions
+  --depth N                 Harvest depth. Default: 1
+  -n, --max-pages N         Max linked pages to inspect. Default: 100
+  --max-files N             Max files to download
+  --same-site               Restrict harvest/download to same site as seed URL
+  --delay SEC               Delay between linked-page inspections. Default: 0.15
+
+Crawl compatibility:
+  -r, --crawl, --crawl-site Same as --harvest --same-site
+
+Examples:
+  asx-web --research 'https://huyenchip.com/2023/05/02/rlhf.html'
+  asx-web --research -n 200 --depth 1 'https://huyenchip.com/2023/05/02/rlhf.html'
+  asx-web --harvest --docs --images 'https://huyenchip.com/2023/05/02/rlhf.html'
+  asx-web --pdfs 'https://huyenchip.com/2023/05/02/rlhf.html'
+  asx-web -dl=pdf --harvest 'https://huyenchip.com/2023/05/02/rlhf.html'
+  asx-web -gitraw 'https://github.com/opendilab/awesome-RLHF'
+""")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--help", action="store_true")
+    p.add_argument("-o", "--output", default=None)
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--stdout", action="store_true")
+    p.add_argument("--links", action="store_true")
+    p.add_argument("--pdfs", action="store_true")
+    p.add_argument("-h", "--headers", action="store_true")
+    p.add_argument("-gitraw", "--gitraw", action="store_true")
+
+    p.add_argument("--research", action="store_true")
+    p.add_argument("--harvest", action="store_true")
+    p.add_argument("-r", "--crawl", "--crawl-site", dest="crawl", action="store_true")
+    p.add_argument("--images", action="store_true")
+    p.add_argument("--docs", action="store_true")
+    p.add_argument("--media", action="store_true")
+    p.add_argument("-dl", "--download", default=None)
+    p.add_argument("--all-files", action="store_true")
+    p.add_argument("--same-site", action="store_true")
+    p.add_argument("--depth", type=int, default=1)
+    p.add_argument("-n", "--max-pages", type=int, default=100)
+    p.add_argument("--max-files", type=int, default=None)
+    p.add_argument("--delay", type=float, default=0.15)
+    p.add_argument("-t", "--timeout", type=int, default=30)
+
+    p.add_argument("urls", nargs="*")
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.help or not args.urls:
+        show_help()
+        return 0 if args.help else 1
+
+    if args.research:
+        args.harvest = True
+        args.images = True
+        args.docs = True
+        args.links = True
+        args.pdfs = True
+
+    if args.crawl:
+        args.harvest = True
+        args.same_site = True
+
+    root = Path(clean_arg(args.output)).expanduser() if args.output else DEFAULT_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA})
+
+    failures = 0
+
+    for raw in args.urls:
+        url = normalize_url(raw)
+        run_folder = root / f"{safe_name(url)}_{stamp()}"
+        run_folder = unique_path(run_folder)
+        run_folder.mkdir(parents=True, exist_ok=True)
+
+        args._run_folder = str(run_folder)
+        args._download_manifest = []
+        args._download_count = 0
+
+        started = time.time()
+
+        try:
+            if args.verbose:
+                print(f"[asx-web] URL: {url}")
+                print(f"[asx-web] OUTPUT: {run_folder}")
+
+            if args.headers:
+                r = session_head(session, url, args.timeout)
+                lines = [f"url: {url}", f"final_url: {r.url}", f"status_code: {r.status_code}", ""]
+                lines.extend([f"{k}: {v}" for k, v in sorted(r.headers.items())])
+                text = "\n".join(lines) + "\n"
+                print(text, end="")
+                write_text(run_folder / "headers.txt", text)
+                r.close()
+                continue
+
+            if args.gitraw:
+                process_gitraw(session, url, args)
+            else:
+                data, meta = capture_page(session, url, args)
+
+                if data:
+                    if args.images:
+                        for rec in data["images"]:
+                            try:
+                                download_file(session, rec["target_url"], args._run_folder, args, source=url, category="image")
+                            except Exception as err:
+                                eprint(f"IMAGE ERROR: {rec['target_url']}: {err}")
+
+                    if args.docs or args.download or args.all_files or args.media:
+                        for rec in data["links"]:
+                            if wanted_by_args(rec["target_url"], args):
+                                try:
+                                    download_file(session, rec["target_url"], args._run_folder, args, source=url, category=kind_for_url(rec["target_url"]))
+                                except Exception as err:
+                                    eprint(f"FILE ERROR: {rec['target_url']}: {err}")
+
+                    if args.harvest:
+                        harvest(session, url, data, args)
+
+            manifest = args._download_manifest
+            write_text(run_folder / "download_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+            write_records_csv(run_folder / "download_manifest.csv", manifest)
+
+            hashes = [f"{x['sha256']}  {x['output_file']}" for x in manifest if x.get("sha256")]
+            write_text(run_folder / "downloads.sha256", "\n".join(hashes) + ("\n" if hashes else ""))
+
+            summary = {
+                "tool": "asx-web",
+                "version": VERSION,
+                "url": url,
+                "output_folder": str(run_folder),
+                "downloads": len(manifest),
+                "started": datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
+                "ended": now_iso(),
+                "duration_seconds": int(time.time() - started),
+            }
+            write_text(run_folder / "run_summary.json", json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+
+            print(f"OUTPUT_FOLDER: {run_folder}")
+            print(f"DOWNLOADS: {len(manifest)}")
+
+        except Exception as err:
+            failures += 1
+            eprint(f"ERROR: {url}: {type(err).__name__}: {err}")
+            write_text(run_folder / "error.json", json.dumps({
+                "url": url,
+                "error_type": type(err).__name__,
+                "error": str(err),
+                "time": now_iso(),
+            }, indent=2) + "\n")
+
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

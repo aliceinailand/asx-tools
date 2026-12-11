@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+set -u
+IFS=$'\n\t'
+
+BASE="${ASX_TOOLS_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/asx-tools}"
+LOG="$BASE/asx-dindex_command_log.txt"
+INFO="$BASE/cmdline_info.txt"
+
+mkdir -p "$BASE"
+
+timestamp() {
+  date '+%Y-%m-%d %H:%M:%S %Z'
+}
+
+log_line() {
+  printf '[%s] %s\n' "$(timestamp)" "$*" >> "$LOG"
+}
+
+clean_path() {
+  python3 - "$1" <<'ASX_DINDEX_CLEANPATH_PY'
+import sys, urllib.parse
+s = sys.argv[1].strip()
+
+if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+    s = s[1:-1]
+
+if s.startswith("file://"):
+    parsed = urllib.parse.urlparse(s)
+    s = urllib.parse.unquote(parsed.path)
+
+s = urllib.parse.unquote(s)
+print(s)
+ASX_DINDEX_CLEANPATH_PY
+}
+
+show_help() {
+  cat <<'HELP'
+asx-dindex = Alison Scorpion directory index map
+
+Usage:
+  asx-dindex [-r] [-d] [directory...]
+  asx-dindex --help
+  asx-dindex -list
+
+Options:
+  -r, --recursive      Index files inside subdirectories too
+  -d, --delete-bad     Delete empty/broken/mismatched supported files only
+  -h, --help           Show help
+  -list, --list        Show help
+
+Purpose:
+  asx-dindex maps a directory.
+  It creates one simple text report named:
+
+    nameoffolder-index.txt
+Supported files checked for bad-file cleanup:
+  pdf, txt, md, docx, json
+
+All extensions are counted, even unsupported extensions.
+
+Examples:
+  asx-dindex .
+  asx-dindex -r .
+  asx-dindex -r -d .
+  asx-dindex -r "$HOME/Documents/AI_DATA"
+
+Scope rule:
+  asx-dindex maps a directory only.
+  asx-index indexes inside individual files.
+  asx-dindex does not dedupe, merge, compress, split, or chunk.
+HELP
+}
+
+write_info() {
+  touch "$INFO"
+
+    if ! grep -q "^asx-dindex =" "$INFO" 2>/dev/null; then
+      cat >> "$INFO" <<'INFO_EOF'
+
+asx-dindex = directory index map
+  asx-dindex [-r] [-d] [directory...]
+
+Purpose:
+  Creates one simple text report named nameoffolder-index.txt.
+  Counts files, folders, extensions, supported document types, empty files, and bad/mismatched supported
+files.
+
+Options:
+  -r       Recursive directory scan
+  -d       Delete empty/broken/mismatched supported files only
+
+Examples:
+  asx-dindex .
+  asx-dindex -r .
+  asx-dindex -r -d "$HOME/Documents/AI_DATA"
+
+Scope:
+  asx-dindex maps directories only.
+  asx-index indexes inside individual files.
+INFO_EOF
+  fi
+}
+
+lower() {
+  printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+ext_label() {
+  local b e
+  b="$(basename "$1")"
+
+    if [[ "$b" == .* && "$b" != *.*.* ]]; then
+       echo "[no extension]"
+       return
+    fi
+
+    if [[ "$b" == *.* ]]; then
+       e="${b##*.}"
+       echo "$(lower "$e")"
+    else
+       echo "[no extension]"
+    fi
+}
+
+is_supported_ext() {
+  case "$(ext_label "$1")" in
+    pdf|txt|md|docx|json) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+is_probably_text() {
+  python3 - "$1" <<'ASX_DINDEX_TEXTCHECK_PY'
+import sys
+p = sys.argv[1]
+try:
+     data = open(p, "rb").read(8192)
+     if b"\x00" in data:
+         sys.exit(1)
+     sys.exit(0)
+except Exception:
+     sys.exit(1)
+ASX_DINDEX_TEXTCHECK_PY
+}
+
+is_docx_real() {
+  python3 - "$1" <<'ASX_DINDEX_DOCXCHECK_PY'
+import sys, zipfile
+p = sys.argv[1]
+try:
+     with zipfile.ZipFile(p) as z:
+         names = set(z.namelist())
+     sys.exit(0 if "word/document.xml" in names else 1)
+except Exception:
+     sys.exit(1)
+ASX_DINDEX_DOCXCHECK_PY
+}
+
+VALID_STATUS=""
+VALID_NOTE=""
+
+validate_supported_file() {
+  local f="$1"
+  local delete_bad="$2"
+  local ext mime head5
+
+  VALID_STATUS="ok"
+  VALID_NOTE=""
+
+  if [[ ! -f "$f" ]]; then
+     VALID_STATUS="missing"
+     VALID_NOTE="not a regular file"
+     return 1
+  fi
+
+  if [[ ! -s "$f" ]]; then
+    VALID_STATUS="bad"
+    VALID_NOTE="empty file"
+  else
+    ext="$(ext_label "$f")"
+    mime="$(file -b --mime-type "$f" 2>/dev/null || true)"
+
+    case "$ext" in
+      pdf)
+        head5="$(head -c 5 "$f" 2>/dev/null || true)"
+        if [[ "$mime" != "application/pdf" && "$head5" != "%PDF-" ]]; then
+           VALID_STATUS="bad"
+           VALID_NOTE="pdf extension but not a PDF [$mime]"
+        elif ! pdfinfo "$f" >/dev/null 2>&1; then
+           VALID_STATUS="bad"
+           VALID_NOTE="broken/unreadable PDF"
+        fi
+        ;;
+      json)
+        if ! jq empty "$f" >/dev/null 2>&1; then
+           VALID_STATUS="bad"
+           VALID_NOTE="invalid JSON"
+        fi
+        ;;
+      docx)
+        if ! is_docx_real "$f"; then
+           VALID_STATUS="bad"
+           VALID_NOTE="docx extension but not a readable DOCX"
+        fi
+        ;;
+      txt|md)
+        if ! is_probably_text "$f"; then
+             VALID_STATUS="bad"
+             VALID_NOTE="$ext extension but appears binary/mismatched"
+          fi
+          ;;
+      esac
+    fi
+
+    if [[ "$VALID_STATUS" == "bad" ]]; then
+       if [[ "$delete_bad" -eq 1 ]]; then
+          rm -f -- "$f"
+          log_line "DELETE bad file: $f [$VALID_NOTE]"
+          VALID_NOTE="DELETED: $VALID_NOTE"
+       else
+          log_line "BAD file: $f [$VALID_NOTE]"
+       fi
+       return 1
+    fi
+
+    return 0
+}
+
+human_size() {
+  local bytes="$1"
+  if command -v numfmt >/dev/null 2>&1; then
+     numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes}B"
+  else
+     echo "${bytes}B"
+  fi
+}
+
+process_directory() {
+  local input_dir="$1"
+  local recursive="$2"
+  local delete_bad="$3"
+  local dir folder out tmp ext_tmp type_tmp issue_tmp file_tmp largest_tmp
+  local f ext size mime status note total_files total_dirs total_bytes supported_count bad_count
+deleted_count
+
+    dir="$(clean_path "$input_dir")"
+
+    if [[ ! -d "$dir" ]]; then
+       echo "SKIP not a directory: $dir" >&2
+       log_line "SKIP not a directory: $dir"
+       return 0
+    fi
+
+    dir="$(realpath "$dir")"
+    folder="$(basename "$dir")"
+    [[ -n "$folder" ]] || folder="root"
+
+    out="$dir/${folder}-index.txt"
+    tmp="$(mktemp)"
+    ext_tmp="$(mktemp)"
+    type_tmp="$(mktemp)"
+    issue_tmp="$(mktemp)"
+    file_tmp="$(mktemp)"
+    largest_tmp="$(mktemp)"
+
+    total_files=0
+    total_bytes=0
+    supported_count=0
+    bad_count=0
+    deleted_count=0
+
+    if [[ "$recursive" -eq 1 ]]; then
+       total_dirs="$(find "$dir" -mindepth 1 -type d 2>/dev/null | wc -l)"
+    else
+       total_dirs="$(find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
+    fi
+
+    while IFS= read -r -d '' f; do
+      [[ "$(basename "$f")" == "${folder}-index.txt" ]] && continue
+
+      total_files=$((total_files + 1))
+      size="$(stat -c '%s' "$f" 2>/dev/null || echo 0)"
+      total_bytes=$((total_bytes + size))
+      ext="$(ext_label "$f")"
+      mime="$(file -b --mime-type "$f" 2>/dev/null || echo unknown)"
+
+      printf '%s\n' "$ext" >> "$ext_tmp"
+      printf '%s\n' "$size $f" >> "$largest_tmp"
+
+      status="-"
+      note=""
+
+      if is_supported_ext "$f"; then
+        supported_count=$((supported_count + 1))
+
+        if validate_supported_file "$f" "$delete_bad"; then
+           status="ok"
+           note=""
+        else
+           status="bad"
+           note="$VALID_NOTE"
+           bad_count=$((bad_count + 1))
+           [[ "$note" == DELETED:* ]] && deleted_count=$((deleted_count + 1))
+           printf '%s | %s | %s\n' "$status" "$note" "$f" >> "$issue_tmp"
+        fi
+
+        printf '%s\n' "$ext" >> "$type_tmp"
+      fi
+
+    printf '%12s    %-10s   %-24s   %-4s   %s\n' "$(human_size "$size")" "$ext" "$mime" "$status" "$f" >>
+"$file_tmp"
+
+  done < <(
+    if [[ "$recursive" -eq 1 ]]; then
+       find "$dir" -type f -print0 2>/dev/null | sort -z
+    else
+       find "$dir" -maxdepth 1 -type f -print0 2>/dev/null | sort -z
+    fi
+  )
+
+  {
+    echo "ASX_DINDEX DIRECTORY INDEX"
+    echo "======================="
+    echo
+    echo "Folder:         $dir"
+    echo "Report:         $out"
+    echo "Generated:      $(timestamp)"
+    echo "Recursive:      $([[ "$recursive" -eq 1 ]] && echo yes || echo no)"
+    echo "Delete bad:     $([[ "$delete_bad" -eq 1 ]] && echo yes || echo no)"
+    echo
+    echo "SUMMARY"
+    echo "-------"
+    echo "Total files:            $total_files"
+    echo "Total folders:          $total_dirs"
+    echo "Total size:             $(human_size "$total_bytes")"
+    echo "Supported docs found: $supported_count"
+    echo "Bad supported files:    $bad_count"
+    echo "Deleted bad files:      $deleted_count"
+    echo
+    echo "EXTENSION COUNTS"
+    echo "----------------"
+    if [[ -s "$ext_tmp" ]]; then
+       sort "$ext_tmp" | uniq -c | sort -nr | awk '{count=$1; $1=""; sub(/^ /,""); printf "%8s %s\n",
+count, $0}'
+    else
+       echo "No files found."
+    fi
+    echo
+    echo "SUPPORTED DOCUMENT COUNTS"
+    echo "-------------------------"
+    if [[ -s "$type_tmp" ]]; then
+       sort "$type_tmp" | uniq -c | sort -nr | awk '{count=$1; $1=""; sub(/^ /,""); printf "%8s %s\n",
+count, $0}'
+    else
+       echo "No supported document files found."
+    fi
+    echo
+    echo "BAD / EMPTY / MISMATCHED SUPPORTED FILES"
+    echo "----------------------------------------"
+      if [[ -s "$issue_tmp" ]]; then
+         cat "$issue_tmp"
+      else
+         echo "None detected."
+      fi
+      echo
+      echo "LARGEST FILES"
+      echo "-------------"
+      if [[ -s "$largest_tmp" ]]; then
+         sort -nr "$largest_tmp" | head -25 | while read -r sz path; do
+           printf '%12s %s\n' "$(human_size "$sz")" "$path"
+         done
+      else
+         echo "No files found."
+      fi
+      echo
+      echo "FILE LIST"
+      echo "---------"
+      if [[ -s "$file_tmp" ]]; then
+         cat "$file_tmp"
+      else
+         echo "No files found."
+      fi
+    } > "$tmp"
+
+    mv "$tmp" "$out"
+    rm -f "$ext_tmp" "$type_tmp" "$issue_tmp" "$file_tmp" "$largest_tmp"
+
+    echo "DONE: $out"
+    log_line "DONE asx-dindex report=$out recursive=$recursive delete_bad=$delete_bad files=$total_files"
+}
+
+main() {
+  local recursive=0
+  local delete_bad=0
+  local paths=()
+
+    write_info
+
+    if [[ "$#" -eq 0 ]]; then
+       paths=(".")
+    fi
+
+    while [[ "$#" -gt 0 ]]; do
+      case "$1" in
+         -r|--recursive)
+            recursive=1
+            shift
+            ;;
+         -d|--delete-bad)
+            delete_bad=1
+            shift
+            ;;
+         -h|--help|-list|--list)
+            show_help
+            exit 0
+            ;;
+         *)
+            paths+=("$1")
+            shift
+            ;;
+      esac
+    done
+
+    [[ "${#paths[@]}" -gt 0 ]] || paths=(".")
+
+    for p in "${paths[@]}"; do
+      process_directory "$p" "$recursive" "$delete_bad"
+    done
+}
+
+main "$@"

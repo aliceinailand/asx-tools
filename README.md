@@ -4,9 +4,9 @@ Focused, single-purpose file utilities for Alison Scorpion (ASX). Each tool has 
 
 ## Source and release status
 
-The reviewed source lane for this collection was `AI_DATA/ChatGPT`. It contains one standalone `findex` shell script and source for a filename-navigation feature added to FMerge. It does not contain the executable source for most other tools discussed in that folder. Those tools have documentation directories here, with their recovery status clearly marked; conversation records and patch fragments are not represented as complete executable programs.
+The reviewed source lane for this collection was `AI_DATA/ChatGPT`. It contains the standalone `findex` script, complete script bodies embedded in some conversation exports, and source for a filename-navigation feature added to FMerge. The recovered transcript scripts are snapshots, not claims about the latest installed versions. Most other discussed tools have documentation directories with their recovery status clearly marked; patch fragments are not represented as complete executable programs.
 
-The available script is published as [`asx-index/asx-index`](asx-index/asx-index). The FMerge filename-navigation feature is in [`asx-merge`](asx-merge/); its installer is intentionally not included because it patches several machine-wide FMerge paths, including a user-specific implementation path. No installer was run.
+Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx-conv`](asx-conv/), [`asx-diff`](asx-diff/), [`asx-web`](asx-web/), and [`asx-merge`](asx-merge/). The merge folder also contains its filename-navigation feature. Its historical installer and machine-specific tests are intentionally excluded because they patch or depend on user/system-specific paths. No installer was run.
 
 ## Tool inventory
 
@@ -17,18 +17,18 @@ The available script is published as [`asx-index/asx-index`](asx-index/asx-index
 | [asx-split](asx-split/readme.md) | Split supported documents by page or configured unit | Design/history only |
 | [asx-parts](asx-parts/readme.md) | Divide input into a requested number of parts | Design/history only |
 | [asx-chunk](asx-chunk/readme.md) | Split input into size-bounded chunks | Design/history only |
-| [asx-comp](asx-comp/readme.md) | Compress supported files, including specialized PDF modes | Design/history only |
-| [asx-merge](asx-merge/readme.md) | Merge files; available code is a filename-navigation feature | Feature source available; base tool missing |
-| [asx-dindex](asx-dindex/readme.md) | Build a directory-oriented index | Design/history only |
+| [asx-comp](asx-comp/readme.md) | Compress supported files, including specialized PDF modes | Transcript script available |
+| [asx-merge](asx-merge/readme.md) | Merge files; `asx-join` is the historical join alias | Transcript script and feature source available |
+| [asx-dindex](asx-dindex/readme.md) | Build a directory-oriented index | Transcript script available |
 | [asx-read](asx-read/readme.md) | Read/retrieve file content with integrity metadata | Design/history only |
 | [asx-close](asx-close/readme.md) | Close opened files or manage their default application | Mentioned; behavior unresolved |
-| [asx-conv](asx-conv/readme.md) | Convert between supported file formats | Design/history only |
-| [asx-web](asx-web/readme.md) | Crawl or inspect web pages with bounded options | Design/history only |
+| [asx-conv](asx-conv/readme.md) | Convert between supported file formats | Transcript script available |
+| [asx-web](asx-web/readme.md) | Crawl or inspect web pages with bounded options | Transcript script available |
 | [asx-map](asx-map/readme.md) | Map files or relationships into structured records | Mentioned; implementation missing |
 | [asx-verify](asx-verify/readme.md) | Verify files or generated evidence against checks | Mentioned; implementation missing |
 | [asx-chain](asx-chain/readme.md) | Trace tool relationships and data flow | Mentioned; implementation missing |
 | [asx-dedupe](asx-dedupe/readme.md) | Find and optionally handle duplicate files | Mentioned; implementation missing |
-| [asx-diff](asx-diff/readme.md) | Compare files or web snapshots | Mentioned; implementation missing |
+| [asx-diff](asx-diff/readme.md) | Compare files or web snapshots | Transcript script available |
 | [asx-seek](asx-seek/readme.md) | Search files by terms and scoped criteria | Mentioned; implementation missing |
 | [asx-open](asx-open/readme.md) | Open files or folders using the selected application | Design/history only |
 

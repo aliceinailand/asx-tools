@@ -1,0 +1,672 @@
+#!/usr/bin/env bash
+set -u
+IFS=$'\n\t'
+
+BASE="${ASX_TOOLS_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/asx-tools}"
+LOG="$BASE/asx-conv_command_log.txt"
+INFO="$BASE/cmdline_info.txt"
+VENV="$BASE/.venv-asx-conv-transcribe"
+
+mkdir -p "$BASE"
+
+timestamp() {
+  date '+%Y-%m-%d %H:%M:%S %Z'
+}
+
+log_line() {
+  printf '[%s] %s\n' "$(timestamp)" "$*" >> "$LOG"
+}
+
+die() {
+  echo "ERROR: $*" >&2
+  log_line "ERROR: $*"
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+show_help() {
+  cat <<'HELP'
+asx-conv = Alison Scorpion file converter
+
+Usage:
+  asx-conv [options] [task] [file|directory]
+  asx-conv -list
+  asx-conv --help
+
+Options:
+  -r, --recursive          Process subdirectories when input is a directory
+  -ff m                   For mp3_to_txt: use Whisper medium
+  -ff l                   For mp3_to_txt: use Whisper large-v3
+  --ffmpeg=m              Same as -ff m
+  --ffmpeg=l              Same as -ff l
+
+Tasks:
+  eml_to_pdf
+  pdf_to_eml
+  pdf_to_txt
+  pdf_to_docx
+  docx_to_txt
+  docx_to_pdf
+  json_to_txt
+  json_to_pdf
+  jpg_to_png
+  png_to_jpg
+  png_to-jpg
+  webp_to_jpg
+  webp_to_png
+  png_to_webp
+  mp4_to_mp3
+  mp3_to_txt
+
+Examples:
+  asx-conv pdf_to_txt "$HOME/Documents/file.pdf"
+  asx-conv -r pdf_to_txt "$HOME/Documents/Folder"
+  asx-conv docx_to_pdf "$HOME/Documents/example.docx"
+  asx-conv jpg_to_png "$HOME/Pictures/photo.jpg"
+  asx-conv mp4_to_mp3 "$HOME/Videos/example.mp4"
+  asx-conv -ff l mp3_to_txt "$HOME/Audio/example.mp3"
+  asx-conv --ffmpeg=m mp3_to_txt "$HOME/Audio/example.mp3"
+
+Drag/drop:
+  You can drag a file/folder into terminal after the task.
+  asx-conv pdf_to_txt [drag file here]
+HELP
+}
+
+write_info() {
+  cat > "$INFO" <<'INFO_EOF'
+ASX TOOLS COMMAND LINE INDEX
+===============================
+
+Tool inventory:
+  See the ASX Tools repository README.md
+
+File converter:
+  asx-conv [options] [task] [file|directory]
+
+Converter help:
+  asx-conv --help
+  See README.md for the wider tool inventory
+
+Recursive directory conversion:
+  asx-conv -r pdf_to_txt "/path/to/folder"
+
+Whisper / ffmpeg model selector for transcription:
+  asx-conv -ff l mp3_to_txt "/path/to/audio.mp3"
+  asx-conv -ff m mp3_to_txt "/path/to/audio.mp3"
+
+Default transcription model:
+  large-v3
+
+Tasks:
+  eml_to_pdf       Convert .eml email to PDF review copy
+  pdf_to_eml       Package PDF into .eml with extracted text preview and PDF attachment
+  pdf_to_txt       Extract PDF text to .txt
+  pdf_to_docx      Extract PDF text and create .docx
+  docx_to_txt      Convert DOCX to plain text
+  docx_to_pdf      Convert DOCX to PDF using LibreOffice headless
+  json_to_txt      Pretty-print JSON to text
+  json_to_pdf      Pretty-print JSON and convert to PDF
+  jpg_to_png       Convert JPG/JPEG image to PNG
+  png_to_jpg       Convert PNG image to JPG
+  png_to-jpg       Alias for png_to_jpg
+  webp_to_jpg      Convert WEBP image to JPG
+  webp_to_png      Convert WEBP image to PNG
+  png_to_webp      Convert PNG image to WEBP
+  mp4_to_mp3       Extract/convert MP4 audio to MP3
+  mp3_to_txt       Transcribe MP3 to timestamped TXT using faster-whisper
+
+Logs:
+  $BASE/asx-conv_command_log.txt
+
+Related files:
+  /usr/local/bin/asx-conv
+  Tool inventory: ASX Tools repository README.md
+
+Scope rule:
+  asx-conv performs conversions only.
+  Compression belongs to asx-comp.
+  Merge belongs to asx-merge.
+  Split belongs to asx-split.
+  Chunking belongs to asx-chunk.
+INFO_EOF
+}
+
+clean_path() {
+  python3 - "$1" <<'PY'
+import sys, urllib.parse
+s = sys.argv[1].strip()
+
+# Strip common terminal/drag-drop wrappers.
+if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+    s = s[1:-1]
+
+# Handle a file:/// path with spaces from terminal drag and drop.
+if s.startswith("file://"):
+    parsed = urllib.parse.urlparse(s)
+    s = urllib.parse.unquote(parsed.path)
+
+# Decode percent escapes even when terminal gives partial file URI behavior.
+s = urllib.parse.unquote(s)
+
+print(s)
+PY
+}
+
+unique_out() {
+  local wanted="$1"
+  local dir base ext stem n candidate
+  dir="$(dirname "$wanted")"
+  base="$(basename "$wanted")"
+
+  if [[ "$base" == *.* ]]; then
+    stem="${base%.*}"
+    ext=".${base##*.}"
+  else
+    stem="$base"
+    ext=""
+  fi
+
+  candidate="$wanted"
+  n=1
+  while [[ -e "$candidate" ]]; do
+    candidate="$dir/${stem}_converted_${n}${ext}"
+    n=$((n + 1))
+  done
+  printf '%s\n' "$candidate"
+}
+
+img_cmd() {
+  if command -v magick >/dev/null 2>&1; then
+    echo "magick"
+  elif command -v convert >/dev/null 2>&1; then
+    echo "convert"
+  else
+    die "Missing ImageMagick command: magick or convert"
+  fi
+}
+
+libreoffice_cmd() {
+  if command -v libreoffice >/dev/null 2>&1; then
+    echo "libreoffice"
+  elif command -v soffice >/dev/null 2>&1; then
+    echo "soffice"
+  else
+    die "Missing LibreOffice headless command: libreoffice or soffice"
+  fi
+}
+
+ext_lower() {
+  local f="${1##*.}"
+  printf '%s\n' "${f,,}"
+}
+
+task_input_exts() {
+  case "$1" in
+    eml_to_pdf) echo "eml" ;;
+    pdf_to_eml|pdf_to_txt|pdf_to_docx) echo "pdf" ;;
+    docx_to_txt|docx_to_pdf) echo "docx" ;;
+    json_to_txt|json_to_pdf) echo "json" ;;
+    jpg_to_png) echo "jpg jpeg" ;;
+    png_to_jpg|png_to-jpg|png_to_webp) echo "png" ;;
+    webp_to_jpg|webp_to_png) echo "webp" ;;
+    mp4_to_mp3) echo "mp4" ;;
+    mp3_to_txt) echo "mp3" ;;
+    *) die "Unknown task: $1" ;;
+  esac
+}
+
+matches_task_ext() {
+  local task="$1"
+  local file="$2"
+  local got allowed e
+  got="$(ext_lower "$file")"
+  allowed="$(task_input_exts "$task")"
+  for e in $allowed; do
+    [[ "$got" == "$e" ]] && return 0
+  done
+  return 1
+}
+
+eml_to_text_file() {
+  local in="$1"
+  local out="$2"
+  python3 - "$in" "$out" <<'PY'
+import sys, email, re
+from email import policy
+from pathlib import Path
+from html import unescape
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+
+msg = email.message_from_binary_file(src.open("rb"), policy=policy.default)
+
+def html_to_text(s):
+    s = re.sub(r'(?is)<(script|style).*?>.*?</\1>', ' ', s)
+    s = re.sub(r'(?s)<br\s*/?>', '\n', s)
+    s = re.sub(r'(?s)</p\s*>', '\n\n', s)
+    s = re.sub(r'(?s)<.*?>', ' ', s)
+    s = unescape(s)
+    s = re.sub(r'[ \t]+', ' ', s)
+    s = re.sub(r'\n\s+\n', '\n\n', s)
+    return s.strip()
+
+headers = []
+for h in ["Subject", "From", "To", "Cc", "Date"]:
+    if msg.get(h):
+        headers.append(f"{h}: {msg.get(h)}")
+
+plain_parts = []
+html_parts = []
+
+if msg.is_multipart():
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        disp = str(part.get_content_disposition() or "")
+        if disp == "attachment":
+            continue
+        try:
+            content = part.get_content()
+        except Exception:
+            continue
+        if ctype == "text/plain":
+            plain_parts.append(str(content))
+        elif ctype == "text/html":
+            html_parts.append(html_to_text(str(content)))
+else:
+    ctype = msg.get_content_type()
+    content = msg.get_content()
+    if ctype == "text/html":
+        html_parts.append(html_to_text(str(content)))
+    else:
+        plain_parts.append(str(content))
+
+body = "\n\n".join(p.strip() for p in plain_parts if p.strip())
+if not body:
+    body = "\n\n".join(p.strip() for p in html_parts if p.strip())
+
+text = "\n".join(headers) + "\n\n" + (body or "[No readable message body found.]") + "\n"
+dst.write_text(text, encoding="utf-8", errors="replace")
+PY
+}
+
+convert_one() {
+  local task="$1"
+  local src="$2"
+  local model="$3"
+  local ext out tmp tmpdir lo icmd base noext
+
+  src="$(clean_path "$src")"
+  [[ -f "$src" ]] || die "Not a file: $src"
+  matches_task_ext "$task" "$src" || {
+    echo "SKIP: $src does not match task $task"
+    log_line "SKIP task=$task file=$src reason=extension_mismatch"
+    return 0
+  }
+
+  base="$(basename "$src")"
+  noext="${base%.*}"
+
+  case "$task" in
+    eml_to_pdf)
+      lo="$(libreoffice_cmd)"
+      tmpdir="$(mktemp -d)"
+      tmp="$tmpdir/$noext.txt"
+      eml_to_text_file "$src" "$tmp"
+      "$lo" --headless --convert-to pdf --outdir "$tmpdir" "$tmp" >/dev/null 2>&1
+      out="$(unique_out "$(dirname "$src")/$noext.pdf")"
+      mv "$tmpdir/$noext.pdf" "$out"
+      rm -rf "$tmpdir"
+      ;;
+
+    pdf_to_eml)
+      need_cmd pdftotext
+      out="$(unique_out "$(dirname "$src")/$noext.eml")"
+      tmp="$(mktemp)"
+      pdftotext -layout "$src" "$tmp" || true
+      python3 - "$src" "$tmp" "$out" <<'PY'
+import sys, mimetypes
+from pathlib import Path
+from email.message import EmailMessage
+from email.utils import formatdate
+
+pdf = Path(sys.argv[1])
+txt = Path(sys.argv[2])
+out = Path(sys.argv[3])
+
+body = ""
+try:
+    body = txt.read_text(encoding="utf-8", errors="replace").strip()
+except Exception:
+    pass
+if not body:
+    body = "[No extractable PDF text found.]"
+
+msg = EmailMessage()
+msg["Subject"] = f"Converted PDF: {pdf.name}"
+msg["From"] = "alice@localhost"
+msg["To"] = "alice@localhost"
+msg["Date"] = formatdate(localtime=True)
+msg.set_content("PDF text preview:\n\n" + body[:200000])
+
+data = pdf.read_bytes()
+msg.add_attachment(data, maintype="application", subtype="pdf", filename=pdf.name)
+out.write_bytes(bytes(msg))
+PY
+      rm -f "$tmp"
+      ;;
+
+    pdf_to_txt)
+      need_cmd pdftotext
+      out="$(unique_out "$(dirname "$src")/$noext.txt")"
+      pdftotext -layout "$src" "$out"
+      ;;
+
+    pdf_to_docx)
+      need_cmd pdftotext
+      need_cmd pandoc
+      tmp="$(mktemp --suffix=.txt)"
+      out="$(unique_out "$(dirname "$src")/$noext.docx")"
+      pdftotext -layout "$src" "$tmp"
+      pandoc "$tmp" -o "$out"
+      rm -f "$tmp"
+      ;;
+
+    docx_to_txt)
+      need_cmd pandoc
+      out="$(unique_out "$(dirname "$src")/$noext.txt")"
+      pandoc "$src" -t plain -o "$out"
+      ;;
+
+    docx_to_pdf)
+      lo="$(libreoffice_cmd)"
+      tmpdir="$(mktemp -d)"
+      "$lo" --headless --convert-to pdf --outdir "$tmpdir" "$src" >/dev/null 2>&1
+      out="$(unique_out "$(dirname "$src")/$noext.pdf")"
+      mv "$tmpdir/$noext.pdf" "$out"
+      rm -rf "$tmpdir"
+      ;;
+
+    json_to_txt)
+      out="$(unique_out "$(dirname "$src")/$noext.txt")"
+      python3 -m json.tool "$src" > "$out"
+      ;;
+
+    json_to_pdf)
+      lo="$(libreoffice_cmd)"
+      tmpdir="$(mktemp -d)"
+      tmp="$tmpdir/$noext.txt"
+      python3 -m json.tool "$src" > "$tmp"
+      "$lo" --headless --convert-to pdf --outdir "$tmpdir" "$tmp" >/dev/null 2>&1
+      out="$(unique_out "$(dirname "$src")/$noext.pdf")"
+      mv "$tmpdir/$noext.pdf" "$out"
+      rm -rf "$tmpdir"
+      ;;
+
+    jpg_to_png)
+      icmd="$(img_cmd)"
+      out="$(unique_out "$(dirname "$src")/$noext.png")"
+      "$icmd" "$src" "$out"
+      ;;
+
+    png_to_jpg|png_to-jpg)
+      icmd="$(img_cmd)"
+      out="$(unique_out "$(dirname "$src")/$noext.jpg")"
+      "$icmd" "$src" -background white -alpha remove -alpha off "$out"
+      ;;
+
+    webp_to_jpg)
+      icmd="$(img_cmd)"
+      out="$(unique_out "$(dirname "$src")/$noext.jpg")"
+      "$icmd" "$src" -background white -alpha remove -alpha off "$out"
+      ;;
+
+    webp_to_png)
+      icmd="$(img_cmd)"
+      out="$(unique_out "$(dirname "$src")/$noext.png")"
+      "$icmd" "$src" "$out"
+      ;;
+
+    png_to_webp)
+      icmd="$(img_cmd)"
+      out="$(unique_out "$(dirname "$src")/$noext.webp")"
+      "$icmd" "$src" "$out"
+      ;;
+
+    mp4_to_mp3)
+      need_cmd ffmpeg
+      out="$(unique_out "$(dirname "$src")/$noext.mp3")"
+      ffmpeg -hide_banner -y -i "$src" -map 0:a:0? -vn -codec:a libmp3lame -q:a 2 "$out"
+      ;;
+
+    mp3_to_txt)
+      need_cmd python3
+      need_cmd ffmpeg
+      setup_transcribe_env
+      out="$(unique_out "$(dirname "$src")/$noext.$model.txt")"
+      transcribe_mp3 "$src" "$out" "$model"
+      ;;
+
+    *)
+      die "Unknown task: $task"
+      ;;
+  esac
+
+  echo "DONE: $out"
+  log_line "CONVERT task=$task model=$model input=$src output=$out"
+}
+
+setup_transcribe_env() {
+  if [[ ! -x "$VENV/bin/python" ]]; then
+    echo "Creating asx-conv transcription environment..."
+    python3 -m venv "$VENV"
+    "$VENV/bin/python" -m pip install --upgrade pip setuptools wheel
+    "$VENV/bin/python" -m pip install -U faster-whisper ctranslate2 nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+  fi
+
+  local ct2_lib_path
+  ct2_lib_path="$(find "$VENV/lib" -type f \( \
+    -name 'libcublas.so.12' -o \
+    -name 'libcublasLt.so.12' -o \
+    -name 'libcudnn.so.9' -o \
+    -name 'libcudnn_ops.so.9' -o \
+    -name 'libcudnn_cnn.so.9' -o \
+    -name 'libcudnn_adv.so.9' \
+  \) -printf '%h\n' 2>/dev/null | sort -u | paste -sd: -)"
+
+  if [[ -n "${ct2_lib_path:-}" ]]; then
+    export LD_LIBRARY_PATH="$ct2_lib_path:${LD_LIBRARY_PATH:-}"
+  fi
+}
+
+transcribe_mp3() {
+  local src="$1"
+  local out="$2"
+  local model="$3"
+
+  "$VENV/bin/python" - "$src" "$out" "$model" <<'PY'
+import sys, hashlib, datetime
+from pathlib import Path
+from faster_whisper import WhisperModel
+import ctranslate2
+
+src = Path(sys.argv[1])
+out = Path(sys.argv[2])
+model_name = sys.argv[3]
+
+if model_name == "l":
+    model_name = "large-v3"
+elif model_name == "m":
+    model_name = "medium"
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def ts(seconds):
+    seconds = max(0, float(seconds))
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+cuda_count = 0
+try:
+    cuda_count = ctranslate2.get_cuda_device_count()
+except Exception:
+    cuda_count = 0
+
+device = "cuda" if cuda_count > 0 else "cpu"
+compute_type = "int8_float16" if device == "cuda" else "int8"
+
+print(f"Input: {src}")
+print(f"Output: {out}")
+print(f"Model: {model_name}")
+print(f"Device: {device}")
+print(f"Compute: {compute_type}")
+
+model = WhisperModel(model_name, device=device, compute_type=compute_type, num_workers=1)
+
+segments, info = model.transcribe(
+    str(src),
+    beam_size=5,
+    vad_filter=True,
+)
+
+with out.open("w", encoding="utf-8") as f:
+    f.write("ASX_CONV MP3 TRANSCRIPT\n")
+    f.write("====================\n")
+    f.write(f"Created: {datetime.datetime.now().isoformat()}\n")
+    f.write(f"Source: {src}\n")
+    f.write(f"Source SHA256: {sha256_file(src)}\n")
+    f.write(f"Model: {model_name}\n")
+    f.write(f"Device: {device}\n")
+    f.write(f"Compute type: {compute_type}\n")
+    f.write(f"Detected language: {getattr(info, 'language', 'unknown')}\n")
+    f.write("\n")
+    for seg in segments:
+        f.write(f"[{ts(seg.start)} --> {ts(seg.end)}] {seg.text.strip()}\n")
+PY
+}
+
+process_path() {
+  local task="$1"
+  local raw="$2"
+  local recursive="$3"
+  local model="$4"
+  local p find_depth
+
+  p="$(clean_path "$raw")"
+
+  if [[ -f "$p" ]]; then
+    convert_one "$task" "$p" "$model"
+    return
+  fi
+
+  if [[ -d "$p" ]]; then
+    if [[ "$recursive" -eq 1 ]]; then
+      find_depth=()
+    else
+      find_depth=(-maxdepth 1)
+    fi
+
+    while IFS= read -r -d '' f; do
+      if matches_task_ext "$task" "$f"; then
+        convert_one "$task" "$f" "$model"
+      fi
+    done < <(find "$p" "${find_depth[@]}" -type f -print0 | sort -z)
+    return
+  fi
+
+  die "Path not found: $p"
+}
+
+main() {
+  write_info
+
+  local recursive=0
+  local model="large-v3"
+  local task=""
+  local paths=()
+  local arg
+
+  if [[ $# -eq 0 ]]; then
+    show_help
+    exit 0
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+      -h|--help)
+        show_help
+        exit 0
+        ;;
+      -list|--list|list)
+        cat "$INFO"
+        exit 0
+        ;;
+      -r|--recursive)
+        recursive=1
+        shift
+        ;;
+      -ff|--ffmpeg)
+        shift || die "Missing model after $arg"
+        case "${1:-}" in
+          m|medium) model="medium" ;;
+          l|large|large-v3) model="large-v3" ;;
+          *) die "Invalid ffmpeg/Whisper model selector: ${1:-}" ;;
+        esac
+        shift
+        ;;
+      -ff=*|--ffmpeg=*)
+        local val="${arg#*=}"
+        case "$val" in
+          m|medium) model="medium" ;;
+          l|large|large-v3) model="large-v3" ;;
+          *) die "Invalid ffmpeg/Whisper model selector: $val" ;;
+        esac
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        die "Unknown option: $arg"
+        ;;
+      *)
+        if [[ -z "$task" ]]; then
+          task="$arg"
+        else
+          paths+=("$arg")
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  while [[ $# -gt 0 ]]; do
+    paths+=("$1")
+    shift
+  done
+
+  [[ -n "$task" ]] || die "No task given."
+  [[ ${#paths[@]} -gt 0 ]] || die "No file or directory given."
+
+  task="${task//-/_}"
+  log_line "RUN asx-conv recursive=$recursive model=$model task=$task paths=${paths[*]}"
+
+  for p in "${paths[@]}"; do
+    process_path "$task" "$p" "$recursive" "$model"
+  done
+}
+
+main "$@"
