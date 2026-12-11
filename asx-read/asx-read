@@ -1,0 +1,1604 @@
+#!/usr/bin/env python3
+import csv
+import datetime as _dt
+import email
+import email.policy
+import html
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.parse
+import zipfile
+import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+
+VERSION = "0.1"
+BASE = Path(os.environ.get("ASX_TOOLS_HOME") or (Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "asx-tools"))
+LOG = BASE / "asx-read_command_log.txt"
+INFO = BASE / "cmdline_info.txt"
+
+SUPPORTED = {
+    "pdf", "txt", "md", "docx", "json",
+    "csv", "tsv", "html", "htm", "eml",
+    "py", "sh", "bash", "js", "ts", "css", "php", "rb", "go", "rs",
+    "c", "cpp", "cc", "h", "hpp", "java", "kt", "swift", "sql",
+    "yaml", "yml", "toml", "ini", "conf", "log", "xml"
+}
+
+TEXT_EXTS = {
+    "txt", "md", "py", "sh", "bash", "js", "ts", "css", "php", "rb", "go", "rs",
+    "c", "cpp", "cc", "h", "hpp", "java", "kt", "swift", "sql",
+    "yaml", "yml", "toml", "ini", "conf", "log", "xml"
+}
+
+CODE_EXTS = {
+    "py", "sh", "bash", "js", "ts", "css", "php", "rb", "go", "rs",
+    "c", "cpp", "cc", "h", "hpp", "java", "kt", "swift", "sql"
+}
+
+BASE.mkdir(parents=True, exist_ok=True)
+
+
+def now_stamp():
+    return _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def log_line(msg):
+    try:
+        with LOG.open("a", encoding="utf-8") as f:
+            f.write(f"[{now_stamp()}] {msg}\n")
+    except Exception:
+        pass
+
+
+def clean_path(s):
+    s = str(s).strip()
+    if len(s) >= 2 and ((s[0] == s[-1] == "'") or (s[0] == s[-1] == '"')):
+        s = s[1:-1]
+    if s.startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(parsed.path)
+    s = urllib.parse.unquote(s)
+    return s
+
+
+def run_cmd(args, timeout=90):
+    try:
+        p = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def have_cmd(name):
+    return subprocess.run(["bash", "-lc", f"command -v {shlex.quote(name)} >/dev/null 2>&1"]).returncode == 0
+
+
+def human_size(n):
+    try:
+        n = int(n)
+    except Exception:
+        return "unknown"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    size = float(n)
+    for u in units:
+        if size < 1024 or u == units[-1]:
+            if u == "B":
+                return f"{int(size)} {u}"
+            return f"{size:.2f} {u}"
+        size /= 1024
+
+
+def ext_of(path):
+    b = Path(path).name
+    if "." not in b:
+        return ""
+    return b.rsplit(".", 1)[-1].lower()
+
+
+def file_mime(path):
+    rc, out, err = run_cmd(["file", "-b", "--mime-type", path], timeout=10)
+    return out.strip() if rc == 0 and out.strip() else "unknown"
+
+
+def read_text_file(path):
+    for enc in ("utf-8", "utf-8-sig", "latin-1"):
+        try:
+            return Path(path).read_text(encoding=enc, errors="replace")
+        except Exception:
+            pass
+    try:
+        return Path(path).read_bytes().decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def pdf_page_count(path):
+    if not have_cmd("pdfinfo"):
+        return None
+    rc, out, err = run_cmd(["pdfinfo", path], timeout=45)
+    if rc != 0:
+        return None
+    m = re.search(r"^Pages:\s+(\d+)", out, re.M)
+    return int(m.group(1)) if m else None
+
+
+def pdf_metadata_raw(path):
+    if not have_cmd("pdfinfo"):
+        return {}
+    rc, out, err = run_cmd(["pdfinfo", path], timeout=45)
+    meta = {}
+    if rc != 0:
+        return meta
+    for line in out.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            meta[k.strip().lower().replace(" ", "_")] = v.strip()
+    return meta
+
+
+def pdf_text(path, pages=None):
+    if not have_cmd("pdftotext"):
+        return ""
+    args = ["pdftotext", "-layout", "-enc", "UTF-8"]
+    if pages:
+        a, b = pages
+        args += ["-f", str(a), "-l", str(b)]
+    args += [path, "-"]
+    rc, out, err = run_cmd(args, timeout=180)
+    return out if rc == 0 else ""
+
+
+def pdf_image_count(path):
+    if not have_cmd("pdfimages"):
+        return None
+    rc, out, err = run_cmd(["pdfimages", "-list", path], timeout=90)
+    if rc != 0:
+        return None
+    lines = [x for x in out.splitlines() if x.strip()]
+    data = []
+    for line in lines:
+        if re.match(r"^\s*\d+\s+\d+", line):
+            data.append(line)
+    return len(data)
+
+
+def docx_read_xml_text(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml_data = z.read("word/document.xml")
+    except Exception:
+        return "", []
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    try:
+        root = ET.fromstring(xml_data)
+    except Exception:
+        return "", []
+    paragraphs = []
+    styled = []
+    for p in root.findall(".//w:p", ns):
+        texts = []
+        for t in p.findall(".//w:t", ns):
+            if t.text:
+                texts.append(t.text)
+        para = "".join(texts).strip()
+        if not para:
+            continue
+        style = ""
+        ppr = p.find("w:pPr", ns)
+        if ppr is not None:
+            pstyle = ppr.find("w:pStyle", ns)
+            if pstyle is not None:
+                style = pstyle.attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val", "")
+        paragraphs.append(para)
+        styled.append((style, para))
+    return "\n\n".join(paragraphs), styled
+
+
+def docx_metadata(path):
+    out = {}
+    files = {
+        "core": "docProps/core.xml",
+        "app": "docProps/app.xml",
+        "custom": "docProps/custom.xml",
+    }
+    try:
+        with zipfile.ZipFile(path) as z:
+            for label, name in files.items():
+                if name not in z.namelist():
+                    continue
+                raw = z.read(name)
+                try:
+                    root = ET.fromstring(raw)
+                except Exception:
+                    continue
+                for el in root.iter():
+                    tag = el.tag.split("}", 1)[-1].lower()
+                    txt = (el.text or "").strip()
+                    if txt:
+                        out[tag] = txt
+    except Exception:
+        pass
+    return out
+
+
+def docx_image_count(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            return len([n for n in z.namelist() if n.startswith("word/media/")])
+    except Exception:
+        return None
+
+
+def json_text_and_meta(path):
+    raw = read_text_file(path)
+    meta = {}
+    try:
+        obj = json.loads(raw)
+        pretty = json.dumps(obj, indent=2, ensure_ascii=False)
+        meta["valid_json"] = "yes"
+        if isinstance(obj, dict):
+            meta["root_type"] = "object"
+            meta["top_level_keys"] = ", ".join(map(str, list(obj.keys())[:50]))
+        elif isinstance(obj, list):
+            meta["root_type"] = "array"
+            meta["top_level_items"] = str(len(obj))
+        else:
+            meta["root_type"] = type(obj).__name__
+        return pretty, meta
+    except Exception as e:
+        meta["valid_json"] = "no"
+        meta["json_error"] = str(e)
+        return raw, meta
+
+
+def csv_text_and_meta(path, delimiter=None):
+    raw = read_text_file(path)
+    sample = raw[:8192]
+    meta = {}
+    if delimiter is None:
+        try:
+            dialect = csv.Sniffer().sniff(sample)
+            delimiter = dialect.delimiter
+        except Exception:
+            delimiter = "\t" if ext_of(path) == "tsv" else ","
+    rows = []
+    try:
+        reader = csv.reader(raw.splitlines(), delimiter=delimiter)
+        rows = list(reader)
+    except Exception:
+        rows = []
+    meta["delimiter"] = repr(delimiter)
+    meta["rows"] = str(len(rows))
+    meta["columns_max"] = str(max((len(r) for r in rows), default=0))
+    headers = rows[0] if rows else []
+    if headers:
+        meta["headers"] = ", ".join(headers[:50])
+    preview_lines = []
+    for i, row in enumerate(rows[:20], start=1):
+        preview_lines.append(f"{i}: " + " | ".join(row))
+    return "\n".join(preview_lines) if preview_lines else raw, meta, rows
+
+
+def html_extract(path):
+    raw = read_text_file(path)
+    meta = {}
+    visible = ""
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(raw, "html.parser")
+        title = soup.title.get_text(" ", strip=True) if soup.title else ""
+        if title:
+            meta["title"] = title
+        desc = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
+        if desc and desc.get("content"):
+            meta["description"] = desc.get("content").strip()
+        author = soup.find("meta", attrs={"name": re.compile("^author$", re.I)})
+        if author and author.get("content"):
+            meta["author"] = author.get("content").strip()
+        meta["links"] = str(len(soup.find_all("a")))
+        meta["images"] = str(len(soup.find_all("img")))
+        meta["tables"] = str(len(soup.find_all("table")))
+        meta["forms"] = str(len(soup.find_all("form")))
+        meta["scripts"] = str(len(soup.find_all("script")))
+        headings = []
+        for h in soup.find_all(re.compile("^h[1-6]$")):
+            t = h.get_text(" ", strip=True)
+            if t:
+                headings.append(f"{h.name.upper()}: {t}")
+        if headings:
+            meta["headings"] = "\n".join(headings[:100])
+        for bad in soup(["script", "style", "noscript"]):
+            bad.decompose()
+        visible = soup.get_text("\n", strip=True)
+        return visible, meta, raw
+    except Exception:
+        no_script = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
+        visible = re.sub(r"(?s)<[^>]+>", " ", no_script)
+        visible = html.unescape(re.sub(r"\s+", " ", visible)).strip()
+        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+        if m:
+            meta["title"] = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+        meta["links"] = str(len(re.findall(r"(?i)\bhref\s*=", raw)))
+        meta["images"] = str(len(re.findall(r"(?i)<img\b", raw)))
+        return visible, meta, raw
+
+
+def eml_extract(path):
+    raw = Path(path).read_bytes()
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+    except Exception:
+        return read_text_file(path), {}, []
+    meta = {}
+    for k in ["from", "to", "cc", "bcc", "date", "subject", "message-id", "reply-to", "return-path", "content-type"]:
+        v = msg.get(k)
+        if v:
+            meta[k] = str(v)
+    attachments = []
+    bodies = []
+    html_bodies = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            cdisp = part.get_content_disposition()
+            ctype = part.get_content_type()
+            filename = part.get_filename()
+            if cdisp == "attachment" or filename:
+                attachments.append(filename or "(unnamed attachment)")
+                continue
+            try:
+                content = part.get_content()
+            except Exception:
+                continue
+            if ctype == "text/plain" and isinstance(content, str):
+                bodies.append(content)
+            elif ctype == "text/html" and isinstance(content, str):
+                html_bodies.append(content)
+    else:
+        try:
+            content = msg.get_content()
+            if isinstance(content, str):
+                if msg.get_content_type() == "text/html":
+                    html_bodies.append(content)
+                else:
+                    bodies.append(content)
+        except Exception:
+            pass
+    if not bodies and html_bodies:
+        tmp = "__asx_read_tmp_email.html"
+        text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", "\n".join(html_bodies))
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        bodies.append(html.unescape(re.sub(r"\s+", " ", text)).strip())
+    meta["attachments_count"] = str(len(attachments))
+    if attachments:
+        meta["attachments"] = ", ".join(attachments[:100])
+    meta["html_body_present"] = "yes" if html_bodies else "no"
+    return "\n\n".join(bodies), meta, attachments
+
+
+def extract_text(path, pages=None):
+    ext = ext_of(path)
+    if ext == "pdf":
+        return pdf_text(path, pages=pages)
+    if ext == "docx":
+        return docx_read_xml_text(path)[0]
+    if ext == "json":
+        return json_text_and_meta(path)[0]
+    if ext in ("csv", "tsv"):
+        return read_text_file(path)
+    if ext in ("html", "htm"):
+        return html_extract(path)[0]
+    if ext == "eml":
+        return eml_extract(path)[0]
+    return read_text_file(path)
+
+
+def metadata_for(path):
+    ext = ext_of(path)
+    if ext == "pdf":
+        return pdf_metadata_raw(path)
+    if ext == "docx":
+        return docx_metadata(path)
+    if ext == "json":
+        return json_text_and_meta(path)[1]
+    if ext in ("html", "htm"):
+        return html_extract(path)[1]
+    if ext == "eml":
+        return eml_extract(path)[1]
+    if ext in ("csv", "tsv"):
+        return csv_text_and_meta(path)[1]
+    return {}
+
+
+def image_count_for(path):
+    ext = ext_of(path)
+    if ext == "pdf":
+        return pdf_image_count(path)
+    if ext == "docx":
+        return docx_image_count(path)
+    if ext in ("html", "htm"):
+        meta = html_extract(path)[1]
+        return int(meta.get("images", "0")) if meta.get("images", "0").isdigit() else None
+    if ext == "eml":
+        text, meta, attachments = eml_extract(path)
+        imgs = 0
+        for a in attachments:
+            if str(a).lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg")):
+                imgs += 1
+        return imgs
+    return None
+
+
+def stat_details(path):
+    p = Path(path)
+    st = p.stat()
+    details = {
+        "path": str(p.resolve()),
+        "filename": p.name,
+        "extension": ext_of(path) or "[none]",
+        "mime_type": file_mime(path),
+        "size_human": human_size(st.st_size),
+        "size_bytes": f"{st.st_size:,}",
+    }
+    rc, out, err = run_cmd(["stat", "-c", "%x|%y|%z|%w", path], timeout=10)
+    if rc == 0:
+        parts = out.strip().split("|")
+        if len(parts) == 4:
+            details["accessed_time"] = parts[0]
+            details["modified_time"] = parts[1]
+            details["changed_time"] = parts[2]
+            details["created_birth_time"] = parts[3] if parts[3] and parts[3] != "-" else "unavailable from filesystem"
+    else:
+        details["modified_time"] = _dt.datetime.fromtimestamp(st.st_mtime).isoformat()
+        details["created_birth_time"] = "unavailable from filesystem"
+    return details
+
+
+def parse_range(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    m = re.match(r"^(\d+)\s*-\s*(\d+)$", s)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            a, b = b, a
+        return a, b
+    if s.isdigit():
+        n = int(s)
+        return n, n
+    return None
+
+
+def words(text):
+    return re.findall(r"\b[\w'-]+\b", text.lower())
+
+
+def paragraphs(text):
+    chunks = re.split(r"\n\s*\n+", text.strip())
+    out = []
+    for c in chunks:
+        c = re.sub(r"[ \t]+", " ", c).strip()
+        if c:
+            out.append(c)
+    if len(out) <= 1:
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        out = lines
+    return out
+
+
+def sentence_like_summary(text, max_paras=8):
+    ps = paragraphs(text)
+    if not ps:
+        return "[no extractable text]"
+    selected = []
+    for p in ps:
+        if len(p.split()) >= 8:
+            selected.append(p)
+        if len(selected) >= max_paras:
+            break
+    if not selected:
+        selected = ps[:max_paras]
+    return "\n\n".join(selected)
+
+
+def common_terms(text, n=25):
+    stop = set("""
+    the and for that with this from are was were have has had not but you your
+    into upon there their them they she him his her its our out all any can may
+    will would should could been being than then also when where what which who
+    because about after before between over under through page section article
+    """.split())
+    c = Counter(w for w in words(text) if len(w) > 2 and w not in stop and not w.isdigit())
+    return c.most_common(n)
+
+
+def heading_candidates(text, limit=100):
+    out = []
+    for i, line in enumerate(text.splitlines(), start=1):
+        s = line.strip()
+        if not s or len(s) > 160:
+            continue
+        if re.match(r"^(#{1,6}\s+.+)$", s):
+            out.append((i, s))
+        elif re.match(r"(?i)^(chapter|section|article|part|appendix)\s+[\w\dIVXLCDM]+", s):
+            out.append((i, s))
+        elif re.match(r"^\d+(\.\d+)*\.?\s+[A-Z][A-Za-z0-9 ,:'\"()/&-]{3,}$", s):
+            out.append((i, s))
+        elif s.isupper() and len(s.split()) <= 14 and len(s) >= 5:
+            out.append((i, s))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def sectionize(text, target_words=450):
+    ps = paragraphs(text)
+    sections = []
+    current = []
+    count = 0
+    idx = 1
+    for p in ps:
+        wc = len(words(p))
+        current.append(p)
+        count += wc
+        if count >= target_words:
+            body = "\n\n".join(current)
+            sections.append((f"SECTION_{idx:04d}", body, section_weight(body)))
+            idx += 1
+            current = []
+            count = 0
+    if current:
+        body = "\n\n".join(current)
+        sections.append((f"SECTION_{idx:04d}", body, section_weight(body)))
+    return sections
+
+
+def section_weight(text):
+    score = 0.0
+    score += len(re.findall(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", text)) * 1.2
+    score += len(re.findall(r"\$[\d,]+(?:\.\d{2})?", text)) * 1.2
+    score += len(re.findall(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", text)) * 0.5
+    score += len(re.findall(r"\b(section|article|statute|law|court|judge|notice|order|lien|payment|invoice|record|proof|evidence|verify|violation)\b", text, re.I)) * 0.4
+    score += min(len(words(text)) / 150.0, 4.0)
+    return round(score, 2)
+
+
+def regex_email():
+    return r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+
+
+def regex_url():
+    return r"https?://[^\s<>'\")\]]+|www\.[^\s<>'\")\]]+"
+
+
+def regex_tel_generic():
+    return r"(?<!\d)(?:\+?1[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}(?!\d)"
+
+
+def phone_shape_to_regex(shape):
+    s = re.escape(shape)
+    s = s.replace(r"\#", r"\d")
+    s = s.replace(r"\ ", r"[\s.-]?")
+    return s
+
+
+def split_comma_patterns(s):
+    if s is None:
+        return []
+    parts = []
+    cur = []
+    esc = False
+    for ch in s:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ",":
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur).strip())
+    return [p for p in parts if p]
+
+
+def pattern_matches(text, spec):
+    spec = spec.strip()
+    flags = re.I | re.M
+    label = spec
+    if spec.lower() == "email":
+        rgx = regex_email()
+        return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+    if spec.lower().startswith("email:"):
+        val = spec.split(":", 1)[1].strip()
+        rgx = re.escape(val)
+        return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+    if spec.lower() == "tel":
+        rgx = regex_tel_generic()
+        return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+    if spec.lower().startswith("tel:"):
+        val = spec.split(":", 1)[1].strip()
+        if "#" in val:
+            rgx = phone_shape_to_regex(val)
+        else:
+            rgx = re.escape(val)
+        return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+    if spec.lower() == "url":
+        rgx = regex_url()
+        return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+    if spec.lower().startswith("url:"):
+        val = spec.split(":", 1)[1].strip()
+        rgx = regex_url()
+        allm = [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+        return label, [x for x in allm if x[0].lower().startswith(val.lower())]
+    if spec.lower().startswith("regex:"):
+        rgx = spec.split(":", 1)[1]
+        try:
+            return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+        except re.error as e:
+            return label, [(f"[regex error: {e}]", -1)]
+    rgx = re.escape(spec)
+    return label, [(m.group(0), m.start()) for m in re.finditer(rgx, text, flags)]
+
+
+def line_context(text, pos, radius=2):
+    if pos < 0:
+        return ""
+    lines = text.splitlines()
+    running = 0
+    hit_line = 0
+    for i, line in enumerate(lines):
+        running += len(line) + 1
+        if running >= pos:
+            hit_line = i
+            break
+    a = max(0, hit_line - radius)
+    b = min(len(lines), hit_line + radius + 1)
+    out = []
+    for j in range(a, b):
+        out.append(f"{j+1}: {lines[j]}")
+    return "\n".join(out)
+
+
+def count_word_specs(text, spec):
+    items = split_comma_patterns(spec)
+    results = []
+    lower = text.lower()
+    for item in items:
+        raw = item.strip()
+        if raw.lower().startswith("pattern:"):
+            phrase = raw.split(":", 1)[1].strip()
+            count = len(re.findall(re.escape(phrase), text, re.I))
+            results.append((f"pattern: {phrase}", count))
+        else:
+            term = raw
+            count = len(re.findall(r"\b" + re.escape(term) + r"\b", lower, re.I))
+            results.append((term, count))
+    return results
+
+
+def file_header(path, idx=None):
+    p = Path(path)
+    if idx is None:
+        return f"FILE: {p.name}\n" + "=" * (6 + len(p.name))
+    return f"FILE {idx}: {p.name}\n" + "=" * (8 + len(str(idx)) + len(p.name))
+
+
+def module_file_size(path):
+    st = Path(path).stat()
+    return f"FILE SIZE\n---------\nHuman-readable: {human_size(st.st_size)}\nBytes: {st.st_size:,}"
+
+
+def module_file_details(path):
+    d = stat_details(path)
+    lines = ["FILE DETAILS", "------------"]
+    for k, v in d.items():
+        lines.append(f"{k}: {v}")
+    return "\n".join(lines)
+
+
+def module_metadata(path, focus=None):
+    meta = metadata_for(path)
+    if focus:
+        fk = focus.lower().strip().replace(" ", "_")
+        lines = [f"METADATA: {focus}", "-" * (10 + len(focus))]
+        found = False
+        for k, v in meta.items():
+            if fk == k.lower() or fk in k.lower():
+                lines.append(f"{k}: {v}")
+                found = True
+        if not found:
+            lines.append("Not found.")
+            if meta:
+                lines.append("")
+                lines.append("Available metadata fields:")
+                for k in sorted(meta.keys()):
+                    lines.append(f"  {k}")
+            else:
+                lines.append("No metadata found.")
+        return "\n".join(lines)
+    lines = ["METADATA", "--------"]
+    if not meta:
+        lines.append("No metadata found.")
+    else:
+        for k in sorted(meta.keys()):
+            v = meta[k]
+            lines.append(f"{k}: {v}")
+    return "\n".join(lines)
+
+
+def module_counts(path, text=None, include_page=False, include_char=False, include_word=False, include_para=False, include_image=False):
+    if text is None:
+        text = extract_text(path)
+    lines = ["COUNTS", "------"]
+    if include_page:
+        if ext_of(path) == "pdf":
+            pc = pdf_page_count(path)
+            lines.append(f"page_count: {pc if pc is not None else 'unavailable'}")
+        else:
+            lines.append("page_count: unavailable / PDF-first")
+    if include_char:
+        lines.append(f"char_count: {len(text):,}")
+    if include_word:
+        lines.append(f"word_count: {len(words(text)):,}")
+    if include_para:
+        lines.append(f"paragraph_count: {len(paragraphs(text)):,}")
+    if include_image:
+        ic = image_count_for(path)
+        lines.append(f"image_count: {ic if ic is not None else 'unavailable / not applicable'}")
+    return "\n".join(lines)
+
+
+def module_overview(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    ext = ext_of(path)
+    d = stat_details(path)
+    lines = ["OVERVIEW", "--------"]
+    lines.append(f"type: {ext or '[none]'}")
+    lines.append(f"mime_type: {d.get('mime_type')}")
+    lines.append(f"size: {d.get('size_human')} ({d.get('size_bytes')} bytes)")
+    if ext == "pdf":
+        lines.append(f"pages: {pdf_page_count(path) or 'unavailable'}")
+    lines.append(f"characters: {len(text):,}")
+    lines.append(f"words: {len(words(text)):,}")
+    lines.append(f"paragraphs: {len(paragraphs(text)):,}")
+    if ext in CODE_EXTS:
+        lines.append(f"code_file: yes")
+    if ext in ("csv", "tsv"):
+        _, meta, rows = csv_text_and_meta(path)
+        lines.append(f"rows: {meta.get('rows')}")
+        lines.append(f"columns_max: {meta.get('columns_max')}")
+        if meta.get("headers"):
+            lines.append(f"headers: {meta.get('headers')}")
+    if ext in ("html", "htm", "eml", "json", "docx", "pdf"):
+        meta = metadata_for(path)
+        for k in ("title", "author", "subject", "from", "to", "date", "valid_json", "root_type"):
+            if k in meta:
+                lines.append(f"{k}: {meta[k]}")
+    hs = heading_candidates(text, limit=10)
+    if hs:
+        lines.append("")
+        lines.append("Top heading/title candidates:")
+        for ln, h in hs[:10]:
+            lines.append(f"  line {ln}: {h}")
+    terms = common_terms(text, 12)
+    if terms:
+        lines.append("")
+        lines.append("Common terms:")
+        lines.append("  " + ", ".join(f"{w}({c})" for w, c in terms))
+    return "\n".join(lines)
+
+
+def module_summary(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    lines = ["SUMMARY", "-------"]
+    lines.append("Mechanical/extractive summary:")
+    lines.append("")
+    lines.append(sentence_like_summary(text, 8))
+    terms = common_terms(text, 15)
+    if terms:
+        lines.append("")
+        lines.append("Top terms:")
+        lines.append(", ".join(f"{w}({c})" for w, c in terms))
+    return "\n".join(lines)
+
+
+def module_toc(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    ext = ext_of(path)
+    lines = ["TABLE OF CONTENTS / INDEX", "-------------------------"]
+    lines.append("Detection method:")
+    lines.append(f"  file_type: {ext}")
+    if ext == "pdf":
+        lines.append("  PDF bookmarks/outline: not directly available in this first asx-read version")
+        lines.append("  visible TOC / headings: heuristic")
+    elif ext == "docx":
+        lines.append("  DOCX heading styles: attempted")
+    elif ext in ("html", "htm"):
+        lines.append("  HTML h1-h6 headings: attempted")
+    elif ext == "md":
+        lines.append("  Markdown headings: attempted")
+    else:
+        lines.append("  heading/index pattern scan: heuristic")
+    candidates = []
+    if ext == "docx":
+        doc_text, styled = docx_read_xml_text(path)
+        for style, para in styled:
+            if style and ("heading" in style.lower() or "title" in style.lower()):
+                candidates.append((style, para))
+    if ext in ("html", "htm"):
+        meta = html_extract(path)[1]
+        if "headings" in meta:
+            for line in meta["headings"].splitlines():
+                candidates.append(("html", line))
+    if not candidates:
+        candidates = [(f"line {ln}", h) for ln, h in heading_candidates(text, 150)]
+    lines.append("")
+    if not candidates:
+        lines.append("No table of contents / heading candidates detected.")
+    else:
+        lines.append("Possible TOC / index entries:")
+        for src, val in candidates[:150]:
+            lines.append(f"  [{src}] {val}")
+    return "\n".join(lines)
+
+
+def module_chapters(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    lines = ["CHAPTERS / TITLES", "-----------------"]
+    candidates = []
+    for ln, h in heading_candidates(text, 200):
+        if re.search(r"(?i)\b(chapter|title|article|section|part|appendix)\b", h):
+            candidates.append((ln, h))
+    if not candidates:
+        lines.append("No chapter/title candidates detected.")
+        lines.append("Note: PDF chapters are only reliably detectable when bookmarks, heading text, or visible chapter patterns exist.")
+    else:
+        for ln, h in candidates[:200]:
+            lines.append(f"line {ln}: {h}")
+    return "\n".join(lines)
+
+
+def module_summary_index(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    lines = ["SUMMARY INDEX", "-------------"]
+    lines.append("Read-only findex-style view. Source file is not modified.")
+    lines.append("")
+    lines.append(f"characters: {len(text):,}")
+    lines.append(f"words: {len(words(text)):,}")
+    lines.append(f"paragraphs: {len(paragraphs(text)):,}")
+    if ext_of(path) == "pdf":
+        lines.append(f"pages: {pdf_page_count(path) or 'unavailable'}")
+    heads = heading_candidates(text, 50)
+    if heads:
+        lines.append("")
+        lines.append("Heading candidates:")
+        for ln, h in heads:
+            lines.append(f"  line {ln}: {h}")
+    sections = sectionize(text)
+    lines.append("")
+    lines.append("Sections:")
+    for sid, body, weight in sections[:80]:
+        first = re.sub(r"\s+", " ", body).strip()[:140]
+        lines.append(f"  {sid} | weight={weight} | {first}")
+    return "\n".join(lines)
+
+
+def module_high_weight(path, n, text=None):
+    if text is None:
+        text = extract_text(path)
+    sections = sectionize(text)
+    sections.sort(key=lambda x: x[2], reverse=True)
+    lines = [f"HIGH-WEIGHT SECTIONS: top {n}", "-------------------------"]
+    for sid, body, weight in sections[:n]:
+        lines.append("")
+        lines.append(f"{sid}")
+        lines.append(f"weight: {weight}")
+        lines.append(textwrap.shorten(re.sub(r"\s+", " ", body), width=900, placeholder=" ..."))
+    return "\n".join(lines)
+
+
+def module_section(path, section_id, text=None):
+    if text is None:
+        text = extract_text(path)
+    sections = sectionize(text)
+    wanted = section_id.strip().upper()
+    for sid, body, weight in sections:
+        if sid.upper() == wanted:
+            return f"SECTION READ: {sid}\n-------------------\nweight: {weight}\n\n{body}"
+    return f"SECTION READ: {section_id}\n-------------------\nNot found."
+
+
+def module_anchor(path, anchor, text=None):
+    if text is None:
+        text = extract_text(path)
+    lines = text.splitlines()
+    label = str(anchor).strip()
+    if not lines:
+        return f"ANCHOR: {label}\n--------------\n[no extractable text]"
+    if label.lower() in ("start", "beginning"):
+        a, b = 0, min(len(lines), 80)
+    elif label.lower() == "middle":
+        mid = len(lines) // 2
+        a, b = max(0, mid - 40), min(len(lines), mid + 40)
+    elif label.lower() in ("end", "finish"):
+        a, b = max(0, len(lines) - 80), len(lines)
+    else:
+        joined = "\n".join(lines)
+        pos = joined.lower().find(label.lower())
+        if pos < 0:
+            return f"ANCHOR: {label}\n--------------\nNot found."
+        running = 0
+        hit = 0
+        for i, line in enumerate(lines):
+            running += len(line) + 1
+            if running >= pos:
+                hit = i
+                break
+        a, b = max(0, hit - 40), min(len(lines), hit + 40)
+    out = [f"ANCHOR: {label}", "--------------"]
+    for i in range(a, b):
+        out.append(f"{i+1}: {lines[i]}")
+    return "\n".join(out)
+
+
+def module_lines(path, rng, text=None):
+    if text is None:
+        text = extract_text(path)
+    pr = parse_range(rng)
+    if not pr:
+        return "LINES\n-----\nInvalid line range."
+    a, b = pr
+    lines = text.splitlines()
+    out = [f"LINES {a}-{b}", "----------"]
+    for i in range(max(1, a), min(len(lines), b) + 1):
+        out.append(f"{i}: {lines[i-1]}")
+    return "\n".join(out)
+
+
+def module_pages(path, rng, raw_text=False):
+    pr = parse_range(rng)
+    if not pr:
+        return "PAGES\n-----\nInvalid page range."
+    if ext_of(path) != "pdf":
+        return "PAGES\n-----\n-p/--pages is PDF-first. For TXT/MD/CSV/code, use --lines."
+    text = pdf_text(path, pages=pr)
+    return f"PAGES {pr[0]}-{pr[1]}\n----------\n{text}"
+
+
+def module_pattern_single(path, spec, text=None):
+    if text is None:
+        text = extract_text(path)
+    lines = ["PATTERN SEARCH", "--------------"]
+    specs = split_comma_patterns(spec)
+    if not specs:
+        lines.append("No pattern supplied.")
+        return "\n".join(lines)
+    for sp in specs:
+        label, matches = pattern_matches(text, sp)
+        lines.append("")
+        lines.append(f"pattern: {label}")
+        lines.append(f"matches: {len([m for m in matches if m[1] >= 0]) if matches else 0}")
+        for val, pos in matches[:50]:
+            lines.append(f"  - {val}")
+            ctx = line_context(text, pos, 1)
+            if ctx:
+                lines.append(textwrap.indent(ctx, "    "))
+    return "\n".join(lines)
+
+
+def module_count_words(path, spec, text=None):
+    if text is None:
+        text = extract_text(path)
+    lines = ["COUNT WORDS / PATTERNS", "----------------------"]
+    for label, cnt in count_word_specs(text, spec):
+        lines.append(f"{label}: {cnt}")
+    return "\n".join(lines)
+
+
+def module_code_overview(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    ext = ext_of(path)
+    lines = ["CODE STRUCTURE", "--------------"]
+    lines.append(f"extension: {ext}")
+    lines.append(f"lines: {len(text.splitlines()):,}")
+    lines.append(f"blank_lines: {sum(1 for x in text.splitlines() if not x.strip()):,}")
+    lines.append(f"comment_like_lines: {sum(1 for x in text.splitlines() if x.strip().startswith(('#', '//', '/*', '*', '--'))):,}")
+    todos = [x for x in text.splitlines() if re.search(r"\b(TODO|FIXME|BUG|HACK)\b", x, re.I)]
+    lines.append(f"todo_fixme_markers: {len(todos)}")
+    imports = []
+    funcs = []
+    classes = []
+    if ext == "py":
+        for line in text.splitlines():
+            s = line.strip()
+            if re.match(r"^(import|from)\s+", s):
+                imports.append(s)
+            if re.match(r"^def\s+\w+", s):
+                funcs.append(s)
+            if re.match(r"^class\s+\w+", s):
+                classes.append(s)
+    else:
+        for line in text.splitlines():
+            s = line.strip()
+            if re.match(r"^(import|from|include|require|use)\b", s):
+                imports.append(s)
+            if re.search(r"\b(function|def|fn)\s+\w+|\w+\s*\([^)]*\)\s*\{", s):
+                funcs.append(s)
+            if re.search(r"\b(class|struct|interface)\s+\w+", s):
+                classes.append(s)
+    if imports:
+        lines.append("")
+        lines.append("Imports/includes:")
+        lines.extend("  " + x[:180] for x in imports[:80])
+    if classes:
+        lines.append("")
+        lines.append("Classes/structs:")
+        lines.extend("  " + x[:180] for x in classes[:80])
+    if funcs:
+        lines.append("")
+        lines.append("Functions:")
+        lines.extend("  " + x[:180] for x in funcs[:120])
+    if todos:
+        lines.append("")
+        lines.append("TODO/FIXME:")
+        lines.extend("  " + x[:180] for x in todos[:80])
+    return "\n".join(lines)
+
+
+def detailed_report(path, text=None):
+    if text is None:
+        text = extract_text(path)
+    parts = [
+        module_overview(path, text),
+        module_file_details(path),
+        module_metadata(path),
+        module_counts(path, text, include_page=True, include_char=True, include_word=True, include_para=True, include_image=True),
+        module_summary(path, text),
+        module_toc(path, text),
+        module_chapters(path, text),
+        module_summary_index(path, text),
+    ]
+    if ext_of(path) in CODE_EXTS:
+        parts.append(module_code_overview(path, text))
+    return "\n\n".join(parts)
+
+
+def show_help():
+    print(r"""asx-read = Alison Scorpion read-only terminal file reader
+
+Usage:
+  asx-read [options] [file|files]
+  asx-read --help
+  asx-read -list
+
+Supported input:
+  pdf | txt | md | docx | json | csv | tsv | html | eml | py | code files
+
+Core rule:
+  asx-read is read-only.
+  It never edits, deletes, renames, moves, compresses, merges, converts, or verifies source files.
+  It may print to terminal.
+  It may write a separate .txt output report with -o.
+
+Common examples:
+  asx-read --overview file.pdf
+  asx-read --overview --file-details file.pdf
+  asx-read --all-details file.pdf
+  asx-read --summary file.pdf file2.docx
+  asx-read --summary -p=29-52 file.pdf
+  asx-read --file-size file.pdf
+  asx-read --metadata file.pdf
+  asx-read --metadata:author file.pdf
+  asx-read --toc file.pdf
+  asx-read --chapters file.pdf
+  asx-read --pattern=email file.eml
+  asx-read --pattern=tel file.pdf
+  asx-read --pattern=url file.html
+  asx-read --pattern=regex:"^@.\w+.\w{2,}$" file.txt
+  asx-read --pattern="the big cat,and the giant red hat" file.txt
+  asx-read --pattern=email --multi-file file1.pdf file2.pdf
+  asx-read --count-words=jungle,gym file.pdf
+  asx-read --count-words=pattern:alice and the scorpion file.pdf
+  asx-read --count-words=pattern:alice and the scorpion,pattern:the cat in the hat file.pdf file.docx
+  asx-read --count-words=pattern:alice and the scorpion file.pdf file.docx e=file.pdf
+
+Stacked options:
+  asx-read allows multiple read modules in one command:
+    asx-read --overview --file-details file.pdf
+    asx-read --summary --metadata --toc file.pdf
+    asx-read --page-count --word-count --char-count file.pdf
+
+Primary read modules:
+  --overview              Fast "what is inside this file?" view
+  --summary               Mechanical/extractive summary
+  --report                Detailed report alias
+  --detailed-report       Expanded report
+  --all-details           Full inspection suite, minus separate long report label
+  --summary-index         Read-only findex-style internal map
+  --file-details          Path, extension, MIME, size, accessed/modified/changed/birth time
+  --file-size             Human-readable and byte size only
+
+Counts:
+  --page-count            PDF page count where available
+  --char-count            Character count from extracted text
+  --word-count            Word count from extracted text
+  --para-count            Paragraph count from extracted text
+  --paragraph-count       Alias for --para-count
+  --image-count           Image count where applicable
+  --count-words=ITEMS     Count words or exact phrase patterns
+
+Count-word patterns:
+  --count-words=jungle,gym
+  --count-words=pattern:alice and the scorpion
+  --count-words=pattern:alice and the scorpion,pattern:the cat in the hat
+
+Reading ranges:
+  --pages=29-52           PDF page range
+  -p=29-52                Alias for --pages=29-52
+  --lines 120-180         Text line range
+  --lines=120-180         Text line range
+  --section SECTION_0007  Read generated section from summary index
+  --anchor start          Read start anchor
+  --anchor middle         Read middle anchor
+  --anchor end            Read end anchor
+  --anchor "text"         Read around text anchor
+  --high-weight 5         Show top 5 high-weight generated sections
+  --entire-file           Print all extracted text
+  --raw                   Alias for --entire-file
+
+TOC / chapters:
+  --toc                   Detect table of contents / index-like structure
+  --table-of-contents     Alias for --toc
+  --index                 Alias for --toc
+  --chapters              Detect chapters / title-like sections
+  --titles                Alias for --chapters
+
+Metadata:
+  --metadata              Show available metadata
+  --metadata:author       Show focused metadata field
+  --metadata:title        Show focused metadata field
+  --metadata:created      Show focused metadata field
+  --metadata:modified     Show focused metadata field
+  --metadata:FIELD        Search available metadata keys for FIELD
+
+Pattern search:
+  --pattern=email         Find all email addresses
+  --pattern=email:x@y.com Find exact email
+  --pattern=tel           Find phone-like numbers
+  --pattern=tel:###-###-####  Match phone shape
+  --pattern=url           Find URLs
+  --pattern=url:https://  Find URLs beginning with prefix
+  --pattern=regex:"..."   Regex search
+  --pattern="a,b,c"       Multiple literal searches, comma-delimited
+
+Multi-file:
+  Multiple files are processed separately by default.
+  --multi-file only changes behavior for --pattern.
+  If --multi-file is used without --pattern, asx-read prints a usage notice.
+
+Exclude:
+  e=file.pdf              Exclude file from processing
+  --exclude=file.pdf      Exclude file from processing
+
+Output:
+  By default, asx-read prints results to terminal.
+
+  -o, --output
+      Write output to:
+      asx-read-sub/YYYY-MM-DD_unixtimestamp.txt
+
+  -o=filename, --output=filename
+      Write output to the chosen filename.
+      If .txt is not included, asx-read adds .txt automatically.
+
+  Examples:
+      asx-read --overview file.pdf
+      asx-read --overview file.pdf -o
+      asx-read --overview file.pdf -o=myreport
+      asx-read --overview file.pdf -o=myreport.txt
+      asx-read --all-details file.pdf -o=/path/to/Documents/file_read_report
+
+Verbose:
+  -v, --verbose
+      Show as-is progress while extracting and reading.
+
+Scope:
+  asx-read reads files.
+  fdindex maps directories.
+  findex creates file index artifacts.
+  fverify verifies index/record integrity.
+""")
+
+
+def parse_args(argv):
+    opts = {
+        "modules": [],
+        "files": [],
+        "excludes": [],
+        "verbose": False,
+        "output": None,
+        "output_default": False,
+        "pages": None,
+        "lines": None,
+        "section": None,
+        "anchor": None,
+        "high_weight": None,
+        "pattern": None,
+        "count_words": None,
+        "multi_file": False,
+        "metadata_focus": None,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help", "-list", "--list"):
+            opts["help"] = True
+        elif a in ("-v", "--verbose"):
+            opts["verbose"] = True
+        elif a in ("-o", "--output"):
+            opts["output_default"] = True
+        elif a.startswith("-o="):
+            opts["output"] = a.split("=", 1)[1]
+        elif a.startswith("--output="):
+            opts["output"] = a.split("=", 1)[1]
+        elif a == "-o" and i + 1 < len(argv) and not argv[i+1].startswith("-"):
+            opts["output"] = argv[i+1]
+            i += 1
+        elif a.startswith("e="):
+            opts["excludes"].append(clean_path(a.split("=", 1)[1]))
+        elif a == "--exclude" and i + 1 < len(argv):
+            opts["excludes"].append(clean_path(argv[i+1]))
+            i += 1
+        elif a.startswith("--exclude="):
+            opts["excludes"].append(clean_path(a.split("=", 1)[1]))
+        elif a == "--multi-file":
+            opts["multi_file"] = True
+        elif a in ("--overview", "--summary", "--report", "--detailed-report", "--all-details",
+                   "--summary-index", "--file-details", "--file-size", "--page-count",
+                   "--char-count", "--word-count", "--para-count", "--paragraph-count",
+                   "--image-count", "--toc", "--table-of-contents", "--index",
+                   "--chapters", "--titles", "--entire-file", "--raw"):
+            opts["modules"].append(a)
+        elif a == "--metadata":
+            opts["modules"].append("--metadata")
+        elif a.startswith("--metadata:"):
+            opts["modules"].append("--metadata")
+            opts["metadata_focus"] = a.split(":", 1)[1]
+        elif a.startswith("--pages="):
+            opts["pages"] = a.split("=", 1)[1]
+            opts["modules"].append("--pages")
+        elif a.startswith("-p="):
+            opts["pages"] = a.split("=", 1)[1]
+            opts["modules"].append("--pages")
+        elif a in ("--pages", "-p") and i + 1 < len(argv):
+            opts["pages"] = argv[i+1]
+            opts["modules"].append("--pages")
+            i += 1
+        elif a.startswith("--lines="):
+            opts["lines"] = a.split("=", 1)[1]
+            opts["modules"].append("--lines")
+        elif a == "--lines" and i + 1 < len(argv):
+            opts["lines"] = argv[i+1]
+            opts["modules"].append("--lines")
+            i += 1
+        elif a.startswith("--section="):
+            opts["section"] = a.split("=", 1)[1]
+            opts["modules"].append("--section")
+        elif a == "--section" and i + 1 < len(argv):
+            opts["section"] = argv[i+1]
+            opts["modules"].append("--section")
+            i += 1
+        elif a.startswith("--anchor="):
+            opts["anchor"] = a.split("=", 1)[1]
+            opts["modules"].append("--anchor")
+        elif a == "--anchor" and i + 1 < len(argv):
+            opts["anchor"] = argv[i+1]
+            opts["modules"].append("--anchor")
+            i += 1
+        elif a.startswith("--high-weight="):
+            opts["high_weight"] = a.split("=", 1)[1]
+            opts["modules"].append("--high-weight")
+        elif a == "--high-weight" and i + 1 < len(argv):
+            opts["high_weight"] = argv[i+1]
+            opts["modules"].append("--high-weight")
+            i += 1
+        elif a.startswith("--pattern="):
+            opts["pattern"] = a.split("=", 1)[1]
+            opts["modules"].append("--pattern")
+        elif a == "--pattern" and i + 1 < len(argv):
+            opts["pattern"] = argv[i+1]
+            opts["modules"].append("--pattern")
+            i += 1
+        elif a.startswith("--count-words="):
+            opts["count_words"] = a.split("=", 1)[1]
+            opts["modules"].append("--count-words")
+        elif a == "--count-words" and i + 1 < len(argv):
+            opts["count_words"] = argv[i+1]
+            opts["modules"].append("--count-words")
+            i += 1
+        elif a.startswith("-"):
+            print(f"ERROR: Unknown option: {a}", file=sys.stderr)
+            sys.exit(1)
+        else:
+            opts["files"].append(clean_path(a))
+        i += 1
+    return opts
+
+
+def should_exclude(path, excludes):
+    if not excludes:
+        return False
+    rp = str(Path(path).resolve())
+    bn = Path(path).name
+    for e in excludes:
+        ce = clean_path(e)
+        if ce == path or ce == bn:
+            return True
+        try:
+            if str(Path(ce).resolve()) == rp:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def prepare_output_path(files, output, output_default):
+    if not output and not output_default:
+        return None
+    if output_default:
+        base_dir = Path(files[0]).parent if files else Path.cwd()
+        outdir = base_dir / "asx-read-sub"
+        outdir.mkdir(parents=True, exist_ok=True)
+        stamp = _dt.datetime.now().strftime("%Y-%m-%d")
+        unixt = int(time.time())
+        return outdir / f"{stamp}_{unixt}.txt"
+    p = Path(output).expanduser()
+    if p.suffix.lower() != ".txt":
+        p = Path(str(p) + ".txt")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def process_one_file(path, opts, idx=None):
+    verbose = opts["verbose"]
+    p = Path(path)
+    if not p.exists():
+        return f"FILE: {path}\nERROR: file not found"
+    if not p.is_file():
+        return f"FILE: {path}\nERROR: not a regular file"
+    ext = ext_of(path)
+    if ext not in SUPPORTED:
+        note = f"NOTE: unsupported extension '{ext}'. Attempting text-style read anyway."
+    else:
+        note = ""
+    if verbose:
+        print(f"[asx-read] reading: {path}", file=sys.stderr)
+        print(f"[asx-read] extension: {ext or '[none]'}", file=sys.stderr)
+    pages = parse_range(opts["pages"]) if opts.get("pages") else None
+    text = None
+    if any(m in opts["modules"] for m in ["--overview", "--summary", "--report", "--detailed-report", "--all-details",
+                                          "--summary-index", "--char-count", "--word-count", "--para-count",
+                                          "--paragraph-count", "--toc", "--table-of-contents", "--index",
+                                          "--chapters", "--titles", "--entire-file", "--raw", "--pattern",
+                                          "--count-words", "--lines", "--section", "--anchor", "--high-weight"]):
+        if verbose:
+            print("[asx-read] extracting text...", file=sys.stderr)
+        text = extract_text(path, pages=pages if ext == "pdf" else None)
+
+    parts = [file_header(path, idx)]
+    if note:
+        parts.append(note)
+
+    modules = opts["modules"][:]
+    if not modules:
+        modules = ["--overview"]
+
+    # Expand all-details into concrete modules.
+    expanded = []
+    for m in modules:
+        if m == "--all-details":
+            expanded.extend([
+                "--overview", "--file-details", "--summary-index", "--metadata", "--toc",
+                "--chapters", "--page-count", "--char-count", "--word-count",
+                "--para-count", "--image-count"
+            ])
+            if ext in CODE_EXTS:
+                expanded.append("--code")
+        else:
+            expanded.append(m)
+    modules = expanded
+
+    # If report requested, report is the detailed report bundle.
+    for m in modules:
+        if m == "--overview":
+            parts.append(module_overview(path, text))
+        elif m == "--summary":
+            parts.append(module_summary(path, text))
+        elif m in ("--report", "--detailed-report"):
+            parts.append(detailed_report(path, text))
+        elif m == "--summary-index":
+            parts.append(module_summary_index(path, text))
+        elif m == "--file-details":
+            parts.append(module_file_details(path))
+        elif m == "--file-size":
+            parts.append(module_file_size(path))
+        elif m == "--metadata":
+            parts.append(module_metadata(path, opts.get("metadata_focus")))
+        elif m == "--page-count":
+            parts.append(module_counts(path, text, include_page=True))
+        elif m == "--char-count":
+            parts.append(module_counts(path, text, include_char=True))
+        elif m == "--word-count":
+            parts.append(module_counts(path, text, include_word=True))
+        elif m in ("--para-count", "--paragraph-count"):
+            parts.append(module_counts(path, text, include_para=True))
+        elif m == "--image-count":
+            parts.append(module_counts(path, text, include_image=True))
+        elif m == "--count-words":
+            parts.append(module_count_words(path, opts.get("count_words") or "", text))
+        elif m in ("--toc", "--table-of-contents", "--index"):
+            parts.append(module_toc(path, text))
+        elif m in ("--chapters", "--titles"):
+            parts.append(module_chapters(path, text))
+        elif m == "--pages":
+            parts.append(module_pages(path, opts.get("pages")))
+        elif m == "--lines":
+            parts.append(module_lines(path, opts.get("lines"), text))
+        elif m == "--section":
+            parts.append(module_section(path, opts.get("section") or "", text))
+        elif m == "--anchor":
+            parts.append(module_anchor(path, opts.get("anchor") or "", text))
+        elif m == "--high-weight":
+            try:
+                n = int(opts.get("high_weight") or "5")
+            except Exception:
+                n = 5
+            parts.append(module_high_weight(path, n, text))
+        elif m in ("--entire-file", "--raw"):
+            parts.append("ENTIRE FILE / RAW EXTRACTED TEXT\n-------------------------------\n" + (text or ""))
+        elif m == "--pattern":
+            parts.append(module_pattern_single(path, opts.get("pattern") or "", text))
+        elif m == "--code":
+            parts.append(module_code_overview(path, text))
+
+    return "\n\n".join(parts)
+
+
+def process_multi_pattern(files, opts):
+    spec = opts.get("pattern") or ""
+    lines = ["MULTI-FILE PATTERN REPORT", "=========================", f"pattern: {spec}", ""]
+    specs = split_comma_patterns(spec)
+    aggregate = {}
+    for f in files:
+        text = extract_text(f)
+        lines.append(file_header(f))
+        for sp in specs:
+            label, matches = pattern_matches(text, sp)
+            clean_matches = [m for m in matches if m[1] >= 0]
+            lines.append(f"pattern: {label}")
+            lines.append(f"matches: {len(clean_matches)}")
+            aggregate.setdefault(label, []).append((f, len(clean_matches)))
+            for val, pos in clean_matches[:20]:
+                lines.append(f"  - {val}")
+        lines.append("")
+    lines.append("CROSS-FILE SUMMARY")
+    lines.append("------------------")
+    for label, entries in aggregate.items():
+        lines.append(f"pattern: {label}")
+        for f, cnt in entries:
+            lines.append(f"  {Path(f).name}: {cnt}")
+    return "\n".join(lines)
+
+
+def write_info():
+    try:
+        INFO.touch(exist_ok=True)
+        current = INFO.read_text(encoding="utf-8", errors="replace")
+        if "asx-read =" not in current:
+            with INFO.open("a", encoding="utf-8") as f:
+                f.write("""
+
+asx-read = Alison Scorpion read-only terminal file reader
+  asx-read [options] [file|files]
+  asx-read --help
+  asx-read -list
+
+Supported:
+  pdf txt md docx json csv tsv html eml py code files
+
+Common:
+  asx-read --overview file.pdf
+  asx-read --overview --file-details file.pdf
+  asx-read --all-details file.pdf
+  asx-read --summary -p=29-52 file.pdf
+  asx-read --metadata file.pdf
+  asx-read --metadata:author file.pdf
+  asx-read --toc file.pdf
+  asx-read --pattern=email file.eml
+  asx-read --count-words=pattern:alice and the scorpion file.pdf
+  asx-read --overview file.pdf -o
+  asx-read --overview file.pdf -o=myreport
+
+Output:
+  default prints to terminal
+  -o writes asx-read-sub/YYYY-MM-DD_unixtimestamp.txt
+  -o=name writes name.txt if .txt not included
+
+Scope:
+  read-only; may only write separate .txt output reports
+""")
+    except Exception:
+        pass
+
+
+def main():
+    write_info()
+    opts = parse_args(sys.argv[1:])
+    if opts.get("help"):
+        show_help()
+        return 0
+
+    files = [f for f in opts["files"] if not should_exclude(f, opts["excludes"])]
+
+    log_line("COMMAND: " + " ".join(shlex.quote(x) for x in sys.argv))
+
+    if opts["multi_file"] and not opts.get("pattern"):
+        print("NOTICE:")
+        print("--multi-file is only used with --pattern.")
+        print("Example:")
+        print("  asx-read --pattern=email --multi-file file1.pdf file2.pdf")
+        return 0
+
+    if not files:
+        print("ERROR: Missing file input.", file=sys.stderr)
+        print("Try: asx-read --help", file=sys.stderr)
+        return 1
+
+    for f in files:
+        ext = ext_of(f)
+        if ext not in SUPPORTED:
+            pass
+
+    if opts["multi_file"] and opts.get("pattern"):
+        output = process_multi_pattern(files, opts)
+    else:
+        chunks = []
+        for idx, f in enumerate(files, start=1):
+            chunks.append(process_one_file(f, opts, idx if len(files) > 1 else None))
+        output = "\n\n".join(chunks)
+
+    outpath = prepare_output_path(files, opts.get("output"), opts.get("output_default"))
+    if outpath:
+        outpath.write_text(output + "\n", encoding="utf-8", errors="replace")
+        print(f"asx-read output written: {outpath}")
+    else:
+        print(output)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

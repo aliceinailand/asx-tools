@@ -6,7 +6,7 @@ Focused, single-purpose file utilities for Alison Scorpion (ASX). Each tool has 
 
 The reviewed source lane for this collection was `AI_DATA/ChatGPT`. It contains the standalone `findex` script, complete script bodies embedded in some conversation exports, and source for a filename-navigation feature added to FMerge. The recovered transcript scripts are snapshots, not claims about the latest installed versions. Most other discussed tools have documentation directories with their recovery status clearly marked; patch fragments are not represented as complete executable programs.
 
-Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx-dtree`](asx-dtree/), [`asx-dindex`](asx-dindex/), [`asx-seek`](asx-seek/), [`asx-dedupe`](asx-dedupe/), [`asx-delete`](asx-delete/), [`asx-comp`](asx-comp/), [`asx-conv`](asx-conv/), [`asx-diff`](asx-diff/), [`asx-web`](asx-web/), and [`asx-merge`](asx-merge/). The merge folder also contains its filename-navigation feature. Its historical installer and machine-specific tests are intentionally excluded because they patch or depend on user/system-specific paths. No installer was run.
+Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx-dtree`](asx-dtree/), [`asx-dindex`](asx-dindex/), [`asx-seek`](asx-seek/), [`asx-dedupe`](asx-dedupe/), [`asx-delete`](asx-delete/), [`asx-comp`](asx-comp/), [`asx-conv`](asx-conv/), [`asx-diff`](asx-diff/), [`asx-web`](asx-web/), [`asx-read`](asx-read/), and [`asx-merge`](asx-merge/). The merge folder also contains its filename-navigation feature. Its historical installer and machine-specific tests are intentionally excluded because they patch or depend on user/system-specific paths. No installer was run.
 
 ## Tool inventory
 
@@ -21,7 +21,7 @@ Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx
 | [asx-merge](asx-merge/readme.md) | Merge files; `asx-join` is the historical join alias | Transcript script and feature source available |
 | [asx-dindex](asx-dindex/readme.md) | Build a directory-oriented index | Transcript script available |
 | [asx-dtree](asx-dtree/readme.md) | Produce a tree map with per-file summary cards | Transcript script available |
-| [asx-read](asx-read/readme.md) | Read/retrieve targeted file content with integrity metadata | Helper source available; main tool missing |
+| [asx-read](asx-read/readme.md) | Read local files, extract document text/metadata, and emit structured retrieval records; companion codebase profiler | Transcript command and helper source available |
 | [asx-extract](asx-extract/readme.md) | Deterministically extract text, images, metadata, and attachments | Design/history only |
 | [asx-close](asx-close/readme.md) | Close opened files or manage their default application | Mentioned; behavior unresolved |
 | [asx-conv](asx-conv/readme.md) | Convert between supported file formats | Transcript script available |
