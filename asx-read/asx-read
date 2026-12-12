@@ -883,7 +883,7 @@ def module_summary_index(path, text=None):
     if text is None:
         text = extract_text(path)
     lines = ["SUMMARY INDEX", "-------------"]
-    lines.append("Read-only findex-style view. Source file is not modified.")
+    lines.append("Read-only ASX Index-style view. Source file is not modified.")
     lines.append("")
     lines.append(f"characters: {len(text):,}")
     lines.append(f"words: {len(words(text)):,}")
@@ -1137,7 +1137,7 @@ Primary read modules:
   --report                Detailed report alias
   --detailed-report       Expanded report
   --all-details           Full inspection suite, minus separate long report label
-  --summary-index         Read-only findex-style internal map
+  --summary-index         Read-only ASX Index-style internal map
   --file-details          Path, extension, MIME, size, accessed/modified/changed/birth time
   --file-size             Human-readable and byte size only
 
@@ -1227,9 +1227,9 @@ Verbose:
 
 Scope:
   asx-read reads files.
-  fdindex maps directories.
-  findex creates file index artifacts.
-  fverify verifies index/record integrity.
+  asx-dindex maps directories.
+  asx-index creates file index artifacts.
+  asx-verify verifies index/record integrity.
 """)
 
 
