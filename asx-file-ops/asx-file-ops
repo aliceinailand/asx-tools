@@ -56,21 +56,21 @@ while (($#)); do
   case "$1" in
     -h|--help) show_help; exit 0 ;;
     -r|--recursive) recursive=1; shift ;;
-    -l|--list) list_only=1; shift ;;
+    -l|--l|--list) list_only=1; shift ;;
     --count-only) count_only=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --no-open-folder) open_folder=0; shift ;;
-    -c|--copy) copy_override=1; shift ;;
+    -c|--c|--copy) copy_override=1; shift ;;
     -m|--move) move_override=1; shift ;;
-    -p=*|--pattern=*|--patterns=*) add_csv content_patterns "${1#*=}"; shift ;;
+    -p=*|--p=*|--pattern=*|--patterns=*) add_csv content_patterns "${1#*=}"; shift ;;
     --name-pattern=*) add_csv name_patterns "${1#*=}"; shift ;;
     --filetype=*) add_csv include_types "${1#*=}"; shift ;;
     --ignore-filetype=*) add_csv ignore_types "${1#*=}"; shift ;;
-    -p|--pattern|--patterns|--name-pattern|--filetype|--ignore-filetype)
+    -p|--p|--pattern|--patterns|--name-pattern|--filetype|--ignore-filetype)
       option="$1"; shift
       (($#)) || { printf 'ERROR: %s requires a value.\n' "$option" >&2; exit 2; }
       case "$option" in
-        -p|--pattern|--patterns) add_csv content_patterns "$1" ;;
+        -p|--p|--pattern|--patterns) add_csv content_patterns "$1" ;;
         --name-pattern) add_csv name_patterns "$1" ;;
         --filetype) add_csv include_types "$1" ;;
         --ignore-filetype) add_csv ignore_types "$1" ;;

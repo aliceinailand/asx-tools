@@ -1,0 +1,634 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REMOTE="${ASX_DRIVE_REMOTE:-GDrive:}"
+MOUNT="${ASX_DRIVE_MOUNT:-$HOME/GDrive}"
+REPORTS="${ASX_DRIVE_REPORTS:-$HOME/asx_drive_reports}"
+
+mkdir -p "$REPORTS"
+
+ts() { date +%Y%m%d_%H%M%S; }
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+json_escape() {
+  python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().rstrip("\n")))' <<<"${1:-}"
+}
+
+is_remote_like() {
+  local p="${1:-}"
+  [[ "$p" =~ ^[A-Za-z0-9_.-]+: ]]
+}
+
+resolve_path() {
+  local p="${1:-}"
+
+  case "$p" in
+    "" )
+      echo "$REMOTE"
+      ;;
+    asx )
+      echo "${REMOTE}Alison Scorpion Data"
+      ;;
+    wotd )
+      echo "${REMOTE}WOTD"
+      ;;
+    GDrive:* )
+      echo "$p"
+      ;;
+    /*|./*|../* )
+      echo "$p"
+      ;;
+    ~/* )
+      echo "${p/#\~/$HOME}"
+      ;;
+    * )
+      if [ -e "$p" ]; then
+        echo "$p"
+      else
+        echo "${REMOTE}${p}"
+      fi
+      ;;
+  esac
+}
+
+require_drive_path() {
+  local p="$1"
+  case "$p" in
+    GDrive:*|"$REMOTE"*) echo "$p" ;;
+    *) die "This command is Google Drive only. Got: $p" ;;
+  esac
+}
+
+path_base() {
+  local p="$1"
+  p="${p%/}"
+  p="${p#GDrive:}"
+  basename "$p"
+}
+
+source_kind() {
+  local src="$1"
+
+  if [ -f "$src" ]; then
+    echo "local_file"
+    return 0
+  fi
+
+  if [ -d "$src" ]; then
+    echo "local_dir"
+    return 0
+  fi
+
+  local rp
+  rp="$(resolve_path "$src")"
+
+  if is_remote_like "$rp"; then
+    local stat_json isdir
+    stat_json="$(rclone lsjson "$rp" --stat 2>/dev/null || true)"
+
+    if [ -z "$stat_json" ]; then
+      echo "missing"
+      return 1
+    fi
+
+    isdir="$(printf '%s' "$stat_json" | python3 -c 'import json,sys; print("true" if json.load(sys.stdin).get("IsDir") else "false")')"
+
+    if [ "$isdir" = "true" ]; then
+      echo "remote_dir"
+    else
+      echo "remote_file"
+    fi
+    return 0
+  fi
+
+  echo "missing"
+  return 1
+}
+
+cmd_mount() {
+  need rclone
+  mkdir -p "$MOUNT"
+
+  if findmnt -rn "$MOUNT" >/dev/null 2>&1; then
+    cat <<JSON
+{
+  "status": "already_mounted",
+  "mount": "$MOUNT",
+  "remote": "$REMOTE",
+  "exit": 0
+}
+JSON
+    exit 0
+  fi
+
+  local log="$REPORTS/asx-drive_mount_$(ts).log"
+
+  nohup rclone mount "$REMOTE" "$MOUNT" \
+    --vfs-cache-mode writes \
+    --vfs-cache-max-size 20G \
+    --vfs-cache-max-age 24h \
+    --dir-cache-time 12h \
+    >>"$log" 2>&1 &
+
+  for _ in $(seq 1 30); do
+    if findmnt -rn "$MOUNT" >/dev/null 2>&1; then
+      cat <<JSON
+{
+  "status": "mounted",
+  "mount": "$MOUNT",
+  "remote": "$REMOTE",
+  "log": "$log",
+  "exit": 0
+}
+JSON
+      exit 0
+    fi
+    sleep 1
+  done
+
+  local stderr
+  stderr="$(tail -40 "$log" 2>/dev/null || true)"
+
+  cat <<JSON
+{
+  "status": "mount_not_ready",
+  "mount": "$MOUNT",
+  "remote": "$REMOTE",
+  "log": "$log",
+  "stderr": $(json_escape "$stderr"),
+  "exit": 1
+}
+JSON
+  exit 1
+}
+
+cmd_unmount() {
+  if ! findmnt -rn "$MOUNT" >/dev/null 2>&1; then
+    echo '{"status":"not_mounted","exit":0}'
+    exit 0
+  fi
+
+  fusermount -u "$MOUNT" 2>/dev/null || fusermount3 -u "$MOUNT" 2>/dev/null || umount "$MOUNT"
+
+  if findmnt -rn "$MOUNT" >/dev/null 2>&1; then
+    echo '{"status":"still_mounted","hint":"close file manager tabs or terminals inside GDrive","exit":1}'
+    exit 1
+  fi
+
+  echo '{"status":"unmounted","exit":0}'
+}
+
+cmd_status() {
+  need rclone
+
+  echo "ASX DRIVE STATUS"
+  echo "============="
+  echo "remote: $REMOTE"
+  echo "mount:  $MOUNT"
+  echo
+
+  if findmnt -rn "$MOUNT" >/dev/null 2>&1; then
+    echo "mount_status: mounted"
+    findmnt "$MOUNT" || true
+  else
+    echo "mount_status: not_mounted"
+  fi
+
+  echo
+  echo "rclone_about:"
+  rclone about "$REMOTE" || true
+}
+
+cmd_copy() {
+  need rclone
+  need python3
+
+  local dryrun="false"
+  local contents="false"
+  local junk="true"
+  local include_deletion="false"
+  local dest=""
+  local -a srcs=()
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run|-n)
+        dryrun="true"
+        ;;
+      --contents)
+        contents="true"
+        ;;
+      --all|--include-junk)
+        junk="false"
+        include_deletion="true"
+        ;;
+      --include-deletion)
+        include_deletion="true"
+        ;;
+      --to)
+        shift
+        [ "$#" -gt 0 ] || die "Missing destination after --to"
+        dest="$1"
+        ;;
+      to)
+        shift
+        [ "$#" -gt 0 ] || die "Missing destination after to"
+        dest="$1"
+        ;;
+      *)
+        srcs+=("$1")
+        ;;
+    esac
+    shift || true
+  done
+
+  [ "${#srcs[@]}" -gt 0 ] || die "Usage: asx-drive copy SOURCE... to DEST [--dry-run] [--contents] [--all] [--include-deletion]"
+  [ -n "$dest" ] || die "Missing destination. Use: asx-drive copy SOURCE... to DEST"
+
+  local dest_resolved
+  dest_resolved="$(resolve_path "$dest")"
+
+  if ! is_remote_like "$dest_resolved"; then
+    mkdir -p "$dest_resolved"
+  fi
+
+  local log="$REPORTS/asx-drive_copy_$(ts).log"
+  local manifest="$REPORTS/asx-drive_copy_manifest_$(ts).tsv"
+
+  {
+    echo "ASX DRIVE COPY"
+    echo "Started: $(date)"
+    echo "Destination: $dest_resolved"
+    echo "Dry run: $dryrun"
+    echo "Contents mode: $contents"
+    echo "ASX safe junk filter: $junk"
+    echo "Include Deletion folders: $include_deletion"
+    echo "Sources:"
+    printf '  - %s\n' "${srcs[@]}"
+    echo
+  } | tee "$log"
+
+  printf "timestamp\tsource\tsource_kind\tdestination\tmode\tdry_run\n" > "$manifest"
+
+  local -a rflag=()
+  if [ "$dryrun" = "true" ]; then
+    rflag+=(--dry-run)
+  fi
+
+  local -a filter_flags=()
+  if [ "$junk" = "true" ]; then
+    filter_flags+=(
+      --exclude "**/__pycache__/**"
+      --exclude "**/.pytest_cache/**"
+      --exclude "**/.mypy_cache/**"
+      --exclude "**/.ruff_cache/**"
+      --exclude "**/.cache/**"
+      --exclude "**/node_modules/**"
+      --exclude "**/.git/**"
+      --exclude "**/venv/**"
+      --exclude "**/.venv/**"
+      --exclude "**/env/**"
+      --exclude "**/site-packages/**"
+      --exclude "**/dist/**"
+      --exclude "**/build/**"
+      --exclude "**/*.tmp"
+      --exclude "**/*.part"
+    )
+  fi
+
+  if [ "$include_deletion" != "true" ]; then
+    filter_flags+=(
+      --exclude "**/Deletion/**"
+      --exclude "**/Trash/**"
+      --exclude "**/.Trash/**"
+    )
+  fi
+
+  local src kind src_resolved base final
+  for src in "${srcs[@]}"; do
+    kind="$(source_kind "$src")" || die "Source not found or unreadable: $src"
+    src_resolved="$(resolve_path "$src")"
+    base="$(path_base "$src_resolved")"
+
+    case "$kind" in
+      local_file|remote_file)
+        final="${dest_resolved%/}/$base"
+
+        {
+          echo
+          echo "COPY FILE"
+          echo "Source: $src_resolved"
+          echo "Destination: $final"
+        } | tee -a "$log"
+
+        printf "%s\t%s\t%s\t%s\tcopyto\t%s\n" "$(date -Is)" "$src_resolved" "$kind" "$final" "$dryrun" >> "$manifest"
+
+        rclone copyto "$src_resolved" "$final" \
+          --progress \
+          "${rflag[@]}" "${filter_flags[@]}" 2>&1 | tee -a "$log"
+        ;;
+
+      local_dir|remote_dir)
+        if [ "$contents" = "true" ]; then
+          final="${dest_resolved%/}"
+        else
+          final="${dest_resolved%/}/$base"
+        fi
+
+        {
+          echo
+          echo "COPY DIRECTORY"
+          echo "Source: $src_resolved"
+          echo "Destination: $final"
+        } | tee -a "$log"
+
+        printf "%s\t%s\t%s\t%s\tcopy_dir\t%s\n" "$(date -Is)" "$src_resolved" "$kind" "$final" "$dryrun" >> "$manifest"
+
+        rclone copy "$src_resolved" "$final" \
+          --progress \
+          --create-empty-src-dirs \
+          "${rflag[@]}" "${filter_flags[@]}" 2>&1 | tee -a "$log"
+        ;;
+
+      *)
+        die "Unhandled source type for $src: $kind"
+        ;;
+    esac
+  done
+
+  {
+    echo
+    echo "Finished: $(date)"
+    echo "Log: $log"
+    echo "Manifest: $manifest"
+  } | tee -a "$log"
+}
+
+cmd_clone() {
+  echo "NOTE: asx-drive clone is deprecated; using asx-drive copy."
+  cmd_copy "$@"
+}
+
+cmd_dupes() {
+  need rclone
+
+  local path="${1:-$REMOTE}"
+  shift || true
+
+  local byhash=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --by-hash) byhash="--by-hash" ;;
+      *) die "Unknown option for dupes: $1" ;;
+    esac
+    shift
+  done
+
+  local target
+  target="$(resolve_path "$path")"
+  target="$(require_drive_path "$target")"
+
+  local log="$REPORTS/asx-drive_dupes_$(ts).log"
+
+  {
+    echo "ASX DRIVE DUPES REPORT"
+    echo "Started: $(date)"
+    echo "Target: $target"
+    echo "Mode: detect/list only"
+    echo "By hash: ${byhash:-false}"
+    echo
+    rclone dedupe --dedupe-mode list $byhash "$target"
+    echo
+    echo "Finished: $(date)"
+  } 2>&1 | tee "$log"
+
+  echo
+  echo "Report: $log"
+}
+
+cmd_dedupe() {
+  need rclone
+
+  local path="${1:-$REMOTE}"
+  shift || true
+
+  local mode="list"
+  local execute="false"
+  local byhash=""
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --mode=*) mode="${1#--mode=}" ;;
+      --mode) shift; mode="${1:-}" ;;
+      --execute) execute="true" ;;
+      --by-hash) byhash="--by-hash" ;;
+      *) die "Unknown option for dedupe: $1" ;;
+    esac
+    shift
+  done
+
+  case "$mode" in
+    list|interactive|skip|first|newest|oldest|largest|smallest|rename) ;;
+    *) die "Invalid dedupe mode: $mode" ;;
+  esac
+
+  local target
+  target="$(resolve_path "$path")"
+  target="$(require_drive_path "$target")"
+
+  local log="$REPORTS/asx-drive_dedupe_${mode}_$(ts).log"
+  local -a runflag=()
+
+  if [ "$mode" != "list" ] && [ "$execute" != "true" ]; then
+    echo "DRY RUN ONLY. Add --execute to perform changes."
+    runflag+=(--dry-run)
+  fi
+
+  {
+    echo "ASX DRIVE DEDUPE"
+    echo "Started: $(date)"
+    echo "Target: $target"
+    echo "Mode: $mode"
+    echo "Execute: $execute"
+    echo "By hash: ${byhash:-false}"
+    echo
+    rclone dedupe --dedupe-mode "$mode" $byhash "${runflag[@]}" "$target"
+    echo
+    echo "Finished: $(date)"
+  } 2>&1 | tee "$log"
+
+  echo
+  echo "Report: $log"
+}
+
+cmd_count() {
+  need rclone
+  need python3
+
+  local dir=""
+  local type="both"
+  local filetype=""
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -dir=*) dir="${1#-dir=}" ;;
+      -type=*) type="${1#-type=}" ;;
+      -filetype=*) filetype="${1#-filetype=}" ;;
+      *) die "Unknown count option: $1" ;;
+    esac
+    shift
+  done
+
+  case "$type" in
+    dir|file|both|"") [ -z "$type" ] && type="both" ;;
+    *) die "Invalid -type. Use dir, file, or both." ;;
+  esac
+
+  local target tmp log
+  target="$(resolve_path "$dir")"
+  target="$(require_drive_path "$target")"
+
+  tmp="$(mktemp)"
+  log="$REPORTS/asx-drive_count_$(ts).json"
+
+  rclone lsjson "$target" -R --fast-list > "$tmp"
+
+  python3 - "$target" "$type" "$filetype" "$tmp" <<'PY' | tee "$log"
+import json, sys, os
+target, typ, filetype, path = sys.argv[1:5]
+with open(path, "r", encoding="utf-8") as f:
+    items = json.load(f)
+
+exts = [x.strip().lower().lstrip(".") for x in filetype.split(",") if x.strip()]
+out = []
+for item in items:
+    isdir = bool(item.get("IsDir"))
+    name = item.get("Name") or item.get("Path") or ""
+    if typ == "file" and isdir:
+        continue
+    if typ == "dir" and not isdir:
+        continue
+    if exts and not isdir:
+        ext = os.path.splitext(name.lower())[1].lstrip(".")
+        if ext not in exts:
+            continue
+    elif exts and isdir:
+        continue
+    out.append(item)
+
+files = [x for x in out if not x.get("IsDir")]
+dirs = [x for x in out if x.get("IsDir")]
+bytes_total = sum(int(x.get("Size") or 0) for x in files)
+
+print(json.dumps({
+    "target": target,
+    "type_filter": typ,
+    "filetype_filter": filetype,
+    "total_matching": len(out),
+    "files": len(files),
+    "dirs": len(dirs),
+    "bytes": bytes_total
+}, indent=2))
+PY
+
+  rm -f "$tmp"
+  echo
+  echo "Report: $log"
+}
+
+cmd_id() {
+  need rclone
+  need python3
+
+  if [ "${1:-}" = "--root" ]; then
+    cat <<JSON
+{
+  "remote": "$REMOTE",
+  "root_url": "https://drive.google.com/drive/my-drive",
+  "note": "asx-drive will not print rclone config because it may contain tokens."
+}
+JSON
+    exit 0
+  fi
+
+  [ "$#" -ge 1 ] || die "Usage: asx-drive id PATH | asx-drive id --root"
+
+  local target rp j
+  target="$1"
+  rp="$(resolve_path "$target")"
+  j="$(rclone lsjson "$rp" --stat)"
+
+  printf '%s' "$j" | python3 - "$rp" <<'PY'
+import json, sys
+rp = sys.argv[1]
+j = json.load(sys.stdin)
+fid = j.get("ID")
+isdir = bool(j.get("IsDir"))
+if fid:
+    j["RemotePath"] = rp
+    j["URL"] = f"https://drive.google.com/drive/folders/{fid}" if isdir else f"https://drive.google.com/file/d/{fid}/view"
+print(json.dumps(j, indent=2))
+PY
+}
+
+cmd_size() {
+  need rclone
+  local target
+  target="$(resolve_path "${1:-}")"
+  rclone size "$target" --json
+}
+
+usage() {
+  cat <<HELP
+asx-drive - ASX Google Drive/rclone operations
+
+Usage:
+  asx-drive mount
+  asx-drive unmount
+  asx-drive status
+  asx-drive size [path|asx|wotd]
+
+  asx-drive copy SOURCE... to DEST [--dry-run] [--contents] [--all] [--include-deletion]
+  asx-drive copy SOURCE... --to DEST [--dry-run] [--contents] [--all] [--include-deletion]
+
+  asx-drive dupes [path|asx|wotd] [--by-hash]
+  asx-drive dedupe [path|asx|wotd] [--mode list|newest|oldest|largest|smallest|rename|interactive] [--by-hash] [--execute]
+
+  asx-drive count [-dir=asx|wotd|path] [-type=dir|file|both] [-filetype=pdf|docx|txt]
+  asx-drive id PATH
+  asx-drive id --root
+
+Aliases:
+  asx  -> GDrive:Alison Scorpion Data
+  wotd -> GDrive:WOTD
+
+Safety:
+  copy   = local/remote file/folder transfer; never deletes destination extras; skips junk/cache/deletion folders unless --all or --include-deletion
+  dupes  = Google Drive duplicate detection/report only
+  dedupe = Google Drive dedupe; non-list modes dry-run unless --execute
+  clone  = deprecated alias to copy
+HELP
+}
+
+case "${1:-help}" in
+  mount) shift; cmd_mount "$@" ;;
+  unmount|umount) shift; cmd_unmount "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  size) shift; cmd_size "$@" ;;
+  copy) shift; cmd_copy "$@" ;;
+  clone) shift; cmd_clone "$@" ;;
+  dupes|dupe) shift; cmd_dupes "$@" ;;
+  dedupe) shift; cmd_dedupe "$@" ;;
+  count) shift; cmd_count "$@" ;;
+  id) shift; cmd_id "$@" ;;
+  help|-h|--help) usage ;;
+  *) die "Unknown asx-drive command: $1. Run: asx-drive help" ;;
+esac
