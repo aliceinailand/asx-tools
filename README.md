@@ -26,7 +26,7 @@ Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx
 | [asx-drive](asx-drive/readme.md) | Manage Google Drive/rclone mount, transfer, count, ID, and duplicate workflows | Complete historical script snapshot; later cleanup/share/open patches documented but not integrated |
 | [asx-dtree](asx-dtree/readme.md) | Produce a tree map with per-file summary cards | Transcript script available |
 | [asx-edup](asx-edup/readme.md) | Historical typo-safe entry point that forwards to ASX Dedupe | Alias wrapper available |
-| [asx-email](asx-email/readme.md) | Search local Maildir by date/header/body and export matching messages as `.eml` | Historical standalone script available; later progress patch not integrated |
+| [asx-email](asx-email/readme.md) | Search local Maildir by date/header/body and export matching messages as `.eml` | Historical standalone snapshot; later progress and matching patches not integrated |
 | [asx-extract](asx-extract/readme.md) | Deterministically extract text, images, metadata, and attachments | Design/history only |
 | [asx-file-ops](asx-file-ops/readme.md) | Shared implementation for list, move, and copy file selection and operations | Transcript script available |
 | [asx-gdrive](asx-gdrive/readme.md) | Google Drive workflow entry distinct from ASX Drive; contract unresolved | Inventory only |

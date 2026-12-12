@@ -4,4 +4,4 @@
 
 ## Source and limits
 
-Recovered from a complete historical `femail` Bash source block in `AI_DATA/ChatGPT/chatgpt-thunderbird-alternative.txt`. The command name and paths are configurable for ASX. Later progress-display changes appear as patch material and are not integrated in this snapshot. The script can synchronize a configured local mail account when run; it has not been run during this repository task, and no mailbox contents were accessed or published.
+Recovered from a complete historical `femail` Bash source block in `AI_DATA/ChatGPT/chatgpt-thunderbird-alternative.txt`. The command name and paths are configurable for ASX. Later progress-display and sender/recipient local-part matching changes appear as patch material and are not integrated in this snapshot. The script can synchronize a configured local mail account when run; it has not been run during this repository task, and no mailbox contents were accessed or published.
