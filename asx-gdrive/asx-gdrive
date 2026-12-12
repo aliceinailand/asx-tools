@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REMOTE="${ASX_DRIVE_REMOTE:-GDrive:}"
-MOUNT="${ASX_DRIVE_MOUNT:-$HOME/GDrive}"
-REPORTS="${ASX_DRIVE_REPORTS:-$HOME/asx_drive_reports}"
+REMOTE="${ASX_GDRIVE_REMOTE:-GDrive:}"
+MOUNT="${ASX_GDRIVE_MOUNT:-$HOME/GDrive}"
+REPORTS="${ASX_GDRIVE_REPORTS:-$HOME/asx_gdrive_reports}"
 
 mkdir -p "$REPORTS"
 
@@ -129,7 +129,7 @@ JSON
     exit 0
   fi
 
-  local log="$REPORTS/asx-drive_mount_$(ts).log"
+  local log="$REPORTS/asx-gdrive_mount_$(ts).log"
 
   nohup rclone mount "$REMOTE" "$MOUNT" \
     --vfs-cache-mode writes \
@@ -189,7 +189,7 @@ cmd_unmount() {
 cmd_status() {
   need rclone
 
-  echo "ASX DRIVE STATUS"
+  echo "ASX GDRIVE STATUS"
   echo "============="
   echo "remote: $REMOTE"
   echo "mount:  $MOUNT"
@@ -250,8 +250,8 @@ cmd_copy() {
     shift || true
   done
 
-  [ "${#srcs[@]}" -gt 0 ] || die "Usage: asx-drive copy SOURCE... to DEST [--dry-run] [--contents] [--all] [--include-deletion]"
-  [ -n "$dest" ] || die "Missing destination. Use: asx-drive copy SOURCE... to DEST"
+  [ "${#srcs[@]}" -gt 0 ] || die "Usage: asx-gdrive copy SOURCE... to DEST [--dry-run] [--contents] [--all] [--include-deletion]"
+  [ -n "$dest" ] || die "Missing destination. Use: asx-gdrive copy SOURCE... to DEST"
 
   local dest_resolved
   dest_resolved="$(resolve_path "$dest")"
@@ -260,11 +260,11 @@ cmd_copy() {
     mkdir -p "$dest_resolved"
   fi
 
-  local log="$REPORTS/asx-drive_copy_$(ts).log"
-  local manifest="$REPORTS/asx-drive_copy_manifest_$(ts).tsv"
+  local log="$REPORTS/asx-gdrive_copy_$(ts).log"
+  local manifest="$REPORTS/asx-gdrive_copy_manifest_$(ts).tsv"
 
   {
-    echo "ASX DRIVE COPY"
+    echo "ASX GDRIVE COPY"
     echo "Started: $(date)"
     echo "Destination: $dest_resolved"
     echo "Dry run: $dryrun"
@@ -373,7 +373,7 @@ cmd_copy() {
 }
 
 cmd_clone() {
-  echo "NOTE: asx-drive clone is deprecated; using asx-drive copy."
+  echo "NOTE: asx-gdrive clone is deprecated; using asx-gdrive copy."
   cmd_copy "$@"
 }
 
@@ -396,10 +396,10 @@ cmd_dupes() {
   target="$(resolve_path "$path")"
   target="$(require_drive_path "$target")"
 
-  local log="$REPORTS/asx-drive_dupes_$(ts).log"
+  local log="$REPORTS/asx-gdrive_dupes_$(ts).log"
 
   {
-    echo "ASX DRIVE DUPES REPORT"
+    echo "ASX GDRIVE DUPES REPORT"
     echo "Started: $(date)"
     echo "Target: $target"
     echo "Mode: detect/list only"
@@ -444,7 +444,7 @@ cmd_dedupe() {
   target="$(resolve_path "$path")"
   target="$(require_drive_path "$target")"
 
-  local log="$REPORTS/asx-drive_dedupe_${mode}_$(ts).log"
+  local log="$REPORTS/asx-gdrive_dedupe_${mode}_$(ts).log"
   local -a runflag=()
 
   if [ "$mode" != "list" ] && [ "$execute" != "true" ]; then
@@ -453,7 +453,7 @@ cmd_dedupe() {
   fi
 
   {
-    echo "ASX DRIVE DEDUPE"
+    echo "ASX GDRIVE DEDUPE"
     echo "Started: $(date)"
     echo "Target: $target"
     echo "Mode: $mode"
@@ -497,7 +497,7 @@ cmd_count() {
   target="$(require_drive_path "$target")"
 
   tmp="$(mktemp)"
-  log="$REPORTS/asx-drive_count_$(ts).json"
+  log="$REPORTS/asx-gdrive_count_$(ts).json"
 
   rclone lsjson "$target" -R --fast-list > "$tmp"
 
@@ -553,13 +553,13 @@ cmd_id() {
 {
   "remote": "$REMOTE",
   "root_url": "https://drive.google.com/drive/my-drive",
-  "note": "asx-drive will not print rclone config because it may contain tokens."
+  "note": "asx-gdrive will not print rclone config because it may contain tokens."
 }
 JSON
     exit 0
   fi
 
-  [ "$#" -ge 1 ] || die "Usage: asx-drive id PATH | asx-drive id --root"
+  [ "$#" -ge 1 ] || die "Usage: asx-gdrive id PATH | asx-gdrive id --root"
 
   local target rp j
   target="$1"
@@ -588,23 +588,23 @@ cmd_size() {
 
 usage() {
   cat <<HELP
-asx-drive - ASX Google Drive/rclone operations
+asx-gdrive - ASX Google Drive/rclone operations
 
 Usage:
-  asx-drive mount
-  asx-drive unmount
-  asx-drive status
-  asx-drive size [path|asx|wotd]
+  asx-gdrive mount
+  asx-gdrive unmount
+  asx-gdrive status
+  asx-gdrive size [path|asx|wotd]
 
-  asx-drive copy SOURCE... to DEST [--dry-run] [--contents] [--all] [--include-deletion]
-  asx-drive copy SOURCE... --to DEST [--dry-run] [--contents] [--all] [--include-deletion]
+  asx-gdrive copy SOURCE... to DEST [--dry-run] [--contents] [--all] [--include-deletion]
+  asx-gdrive copy SOURCE... --to DEST [--dry-run] [--contents] [--all] [--include-deletion]
 
-  asx-drive dupes [path|asx|wotd] [--by-hash]
-  asx-drive dedupe [path|asx|wotd] [--mode list|newest|oldest|largest|smallest|rename|interactive] [--by-hash] [--execute]
+  asx-gdrive dupes [path|asx|wotd] [--by-hash]
+  asx-gdrive dedupe [path|asx|wotd] [--mode list|newest|oldest|largest|smallest|rename|interactive] [--by-hash] [--execute]
 
-  asx-drive count [-dir=asx|wotd|path] [-type=dir|file|both] [-filetype=pdf|docx|txt]
-  asx-drive id PATH
-  asx-drive id --root
+  asx-gdrive count [-dir=asx|wotd|path] [-type=dir|file|both] [-filetype=pdf|docx|txt]
+  asx-gdrive id PATH
+  asx-gdrive id --root
 
 Aliases:
   asx  -> GDrive:Alison Scorpion Data
@@ -630,5 +630,5 @@ case "${1:-help}" in
   count) shift; cmd_count "$@" ;;
   id) shift; cmd_id "$@" ;;
   help|-h|--help) usage ;;
-  *) die "Unknown asx-drive command: $1. Run: asx-drive help" ;;
+  *) die "Unknown asx-gdrive command: $1. Run: asx-gdrive help" ;;
 esac

@@ -6,7 +6,7 @@ Focused, single-purpose file utilities for Alison Scorpion (ASX). Each tool has 
 
 The reviewed source lane for this collection was `AI_DATA/ChatGPT`, including the `ftools` inventory captured in `chatgpt-fmath.txt~`. That inventory names 34 tools. This repository has a folder and `readme.md` for every named tool, plus additional tools found in the ChatGPT records (including the file-operations entry points and the separate open/close histories). Each folder states whether executable source was recovered. Transcript scripts are historical snapshots, not claims about the latest installed versions; design notes and patch fragments are not presented as complete current executables.
 
-Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx-dtree`](asx-dtree/), [`asx-dindex`](asx-dindex/), [`asx-seek`](asx-seek/), [`asx-dedupe`](asx-dedupe/), [`asx-delete`](asx-delete/), [`asx-comp`](asx-comp/), [`asx-conv`](asx-conv/), [`asx-diff`](asx-diff/), [`asx-web`](asx-web/), [`asx-read`](asx-read/), [`asx-merge`](asx-merge/), [`asx-drive`](asx-drive/), [`asx-aszm`](asx-aszm/), [`asx-ocr`](asx-ocr/), [`asx-visual`](asx-visual/), [`asx-term`](asx-term/), and [`asx-ops`](asx-ops/). The file-operations tool is shared by [`asx-file-ops`](asx-file-ops/) and the separate [`asx-list`](asx-list/), [`asx-move`](asx-move/), and [`asx-copy`](asx-copy/) entry points. The merge folder also contains filename-navigation code. Historical machine-specific installers and tests are excluded. No installer was run.
+Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx-dtree`](asx-dtree/), [`asx-dindex`](asx-dindex/), [`asx-seek`](asx-seek/), [`asx-dedupe`](asx-dedupe/), [`asx-delete`](asx-delete/), [`asx-comp`](asx-comp/), [`asx-conv`](asx-conv/), [`asx-diff`](asx-diff/), [`asx-web`](asx-web/), [`asx-read`](asx-read/), [`asx-merge`](asx-merge/), [`asx-gdrive`](asx-gdrive/), [`asx-aszm`](asx-aszm/), [`asx-ocr`](asx-ocr/), [`asx-visual`](asx-visual/), [`asx-term`](asx-term/), [`asx-ops`](asx-ops/), and [`asx-email`](asx-email/). The file-operations tool is shared by [`asx-file-ops`](asx-file-ops/) and the separate [`asx-list`](asx-list/), [`asx-move`](asx-move/), and [`asx-copy`](asx-copy/) entry points. The merge folder also contains filename-navigation code. Historical machine-specific installers and tests are excluded. No installer was run.
 
 ## Tool inventory
 
@@ -23,13 +23,13 @@ Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx
 | [asx-delete](asx-delete/readme.md) | Quarantine selected or empty files | Transcript script available |
 | [asx-diff](asx-diff/readme.md) | Compare files or web snapshots and report content changes | Transcript script available |
 | [asx-dindex](asx-dindex/readme.md) | Build a directory-oriented index | Transcript script available |
-| [asx-drive](asx-drive/readme.md) | Manage Google Drive/rclone mount, transfer, count, ID, and duplicate workflows | Complete historical script snapshot; later cleanup/share/open patches documented but not integrated |
+| [asx-drive](asx-drive/readme.md) | Local-disk status/count/report/tree/cleanup/open workflows | Later installer source flattened in transcript; no reliable standalone script |
 | [asx-dtree](asx-dtree/readme.md) | Produce a tree map with per-file summary cards | Transcript script available |
 | [asx-edup](asx-edup/readme.md) | Historical typo-safe entry point that forwards to ASX Dedupe | Alias wrapper available |
 | [asx-email](asx-email/readme.md) | Search local Maildir by date/header/body and export matching messages as `.eml` | Historical standalone snapshot; later progress and matching patches not integrated |
 | [asx-extract](asx-extract/readme.md) | Deterministically extract text, images, metadata, attachments, or audio; transcript requests route to ASX Scribe | Design/history only |
 | [asx-file-ops](asx-file-ops/readme.md) | Shared implementation for list, move, and copy file selection and operations | Transcript script available |
-| [asx-gdrive](asx-gdrive/readme.md) | Google Drive workflow entry distinct from ASX Drive; contract unresolved | Inventory only |
+| [asx-gdrive](asx-gdrive/readme.md) | Google Drive/rclone mount, transfer, count, ID, and duplicate workflows | Complete historical script snapshot; later cleanup/share/open patches not integrated |
 | [asx-index](asx-index/readme.md) | File metadata and PDF text/image coverage report | Script available |
 | [asx-indexmath](asx-indexmath/readme.md) | Index metrics/calculation utility | PDF extraction damaged Python indentation; no runnable source |
 | [asx-indexrefs](asx-indexrefs/readme.md) | Resolve references between indexed files | Inventory only |
