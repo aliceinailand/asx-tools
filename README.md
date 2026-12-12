@@ -13,7 +13,7 @@ Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx
 | Tool | Purpose | Source status |
 |---|---|---|
 | [asx-aszm](asx-aszm/readme.md) | Combine index, OCR, and visual reports into a basic file-classification summary | Standalone script available |
-| [asx-audio](asx-audio/readme.md) | Inspect, convert, or process audio files | Inventory only |
+| [asx-audio](asx-audio/readme.md) | Extract or convert audio streams, distinct from speech transcription | Inventory and role history only |
 | [asx-chain](asx-chain/readme.md) | Trace tool relationships and data flow | Mentioned; implementation not found |
 | [asx-chunk](asx-chunk/readme.md) | Split supported input into size-bounded chunks | Design and patch history; no complete script |
 | [asx-comp](asx-comp/readme.md) | Compress files, including specialized PDF modes | Transcript script available |
@@ -27,7 +27,7 @@ Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx
 | [asx-dtree](asx-dtree/readme.md) | Produce a tree map with per-file summary cards | Transcript script available |
 | [asx-edup](asx-edup/readme.md) | Historical typo-safe entry point that forwards to ASX Dedupe | Alias wrapper available |
 | [asx-email](asx-email/readme.md) | Search local Maildir by date/header/body and export matching messages as `.eml` | Historical standalone snapshot; later progress and matching patches not integrated |
-| [asx-extract](asx-extract/readme.md) | Deterministically extract text, images, metadata, and attachments | Design/history only |
+| [asx-extract](asx-extract/readme.md) | Deterministically extract text, images, metadata, attachments, or audio; transcript requests route to ASX Scribe | Design/history only |
 | [asx-file-ops](asx-file-ops/readme.md) | Shared implementation for list, move, and copy file selection and operations | Transcript script available |
 | [asx-gdrive](asx-gdrive/readme.md) | Google Drive workflow entry distinct from ASX Drive; contract unresolved | Inventory only |
 | [asx-index](asx-index/readme.md) | File metadata and PDF text/image coverage report | Script available |
@@ -43,12 +43,12 @@ Recovered executable snapshots are published in [`asx-index`](asx-index/), [`asx
 | [asx-parts](asx-parts/readme.md) | Divide input into a requested number of parts | Design/history only |
 | [asx-patterns](asx-patterns/readme.md) | Discover recurring lexical, structural, relational, and other patterns | Design/history only |
 | [asx-read](asx-read/readme.md) | Read local files, extract text/metadata, and emit retrieval records; includes a codebase profiler | Transcript command and helper available |
-| [asx-record](asx-record/readme.md) | Record structured activity or evidence metadata | Inventory only |
-| [asx-scribe](asx-scribe/readme.md) | Create structured written records from source material | Inventory only |
+| [asx-record](asx-record/readme.md) | Voice/audio capture in later role notes; structured activity/evidence metadata in the inventory | Conflicting role descriptions; no source |
+| [asx-scribe](asx-scribe/readme.md) | Speech-to-text transcription for audio/video, split from legacy ASX Text behavior | Role history only |
 | [asx-seek](asx-seek/readme.md) | Search filenames/content and report duplicate files | Transcript script available |
 | [asx-split](asx-split/readme.md) | Split supported documents by page or configured unit | Design/history and patch fragments; no complete script |
 | [asx-term](asx-term/readme.md) | Manage a tmux terminal session, logs, scrollback capture, and clipboard output | Transcript script available |
-| [asx-text](asx-text/readme.md) | Extract or process text from files | Inventory only |
+| [asx-text](asx-text/readme.md) | Intended text transformations; older notes say it was used for media transcription before the proposed migration to ASX Scribe | Role history only |
 | [asx-verify](asx-verify/readme.md) | Verify indexed sources and processing receipts | Mentioned; implementation not found |
 | [asx-visual](asx-visual/readme.md) | Report PDF page text/image counts and image dimensions | Standalone script available |
 | [asx-web](asx-web/readme.md) | Retrieve pages and site maps with provenance metadata | Transcript script available |
