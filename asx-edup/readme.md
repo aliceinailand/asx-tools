@@ -1,7 +1,7 @@
 # ASX Edup
 
-The ChatGPT FTools inventory lists `fedupe` as a duplicate or redundant-file identification tool, separately from `fdedupe`, which manages duplicate files. The reviewed records did not establish an independent complete `fedupe` implementation or clarify its distinct operation.
+`asx-edup` preserves the historical typo-safe `fedupe` entry point by forwarding all arguments to `asx-dedupe`. It has no separate duplicate-detection implementation or policy.
 
 ## Source status
 
-Inventory reference only. No complete standalone executable source was recovered.
+The ChatGPT FTools record explicitly describes `fedupe` as an alias to `fdedupe`. The wrapper requires `asx-dedupe` on `PATH`.

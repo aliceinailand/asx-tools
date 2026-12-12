@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+MAILROOT="${ASX_EMAIL_MAILROOT:-$HOME/Mail/Proton}"
+OUTDIR="${ASX_EMAIL_OUTDIR:-$HOME/email}"
+
+mkdir -p "$OUTDIR"
+
+FILTER=""
+DATE_FILTER=""
+
+for arg in "$@"; do
+    case "$arg" in
+        -f=*)
+            FILTER="${arg#*=}"
+            ;;
+        -d=*)
+            DATE_FILTER="${arg#*=}"
+            ;;
+        *)
+            ;;
+    esac
+done
+
+echo "[asx-email] Syncing mail..."
+mbsync -a >/dev/null 2>&1 || true
+
+TMP=$(mktemp)
+
+find "$MAILROOT" -type f > "$TMP"
+
+while IFS= read -r FILE; do
+
+    [ -f "$FILE" ] || continue
+
+    HEADER=$(head -200 "$FILE")
+
+    MSGID=$(echo "$HEADER" | sed -n 's/^Message-ID:[[:space:]]*//Ip' | head -1)
+
+    if [ -z "$MSGID" ]; then
+        MSGID=$(sha256sum "$FILE" | awk '{print $1}')
+    fi
+
+    MSGID=$(echo "$MSGID" \
+        | tr -d '<>' \
+        | sed 's/[^A-Za-z0-9._-]/_/g' \
+        | cut -c1-80)
+
+    if ls "$OUTDIR"/*_"$MSGID".eml >/dev/null 2>&1; then
+        continue
+    fi
+
+    DATEHDR=$(echo "$HEADER" | sed -n 's/^Date:[[:space:]]*//Ip' | head -1)
+
+    if [ -n "$DATE_FILTER" ]; then
+
+        FILEDATE=$(date -d "$DATEHDR" +%F 2>/dev/null || true)
+
+        if [[ "$DATE_FILTER" =~ ^[0-9]+$ ]]; then
+
+            CUTOFF=$(date -d "-$DATE_FILTER days" +%s)
+
+            FILETS=$(date -d "$FILEDATE" +%s 2>/dev/null || echo 0)
+
+            [ "$FILETS" -ge "$CUTOFF" ] || continue
+
+        else
+
+            FILETS=$(date -d "$FILEDATE" +%s 2>/dev/null || echo 0)
+            FILTERTS=$(date -d "$DATE_FILTER" +%s 2>/dev/null || echo 0)
+
+            [ "$FILETS" -ge "$FILTERTS" ] || continue
+        fi
+    fi
+
+    if [ -n "$FILTER" ]; then
+
+        MATCH=1
+
+        IFS='|' read -ra TERMS <<< "$FILTER"
+
+        for TERM in "${TERMS[@]}"; do
+
+            if [[ "$TERM" =~ ^from: ]]; then
+
+                VALUE="${TERM#from:}"
+
+                echo "$HEADER" | grep -i "^From:.*$VALUE" >/dev/null || MATCH=0
+
+            elif [[ "$TERM" =~ ^to: ]]; then
+
+                VALUE="${TERM#to:}"
+
+                echo "$HEADER" | grep -i "^To:.*$VALUE" >/dev/null || MATCH=0
+
+            elif [[ "$TERM" =~ ^subject: ]]; then
+
+                VALUE="${TERM#subject:}"
+
+                echo "$HEADER" | grep -i "^Subject:.*$VALUE" >/dev/null || MATCH=0
+
+            else
+
+                grep -i "$TERM" "$FILE" >/dev/null || MATCH=0
+
+            fi
+        done
+
+        [ "$MATCH" -eq 1 ] || continue
+    fi
+
+    SUBJECT=$(echo "$HEADER" | sed -n 's/^Subject:[[:space:]]*//Ip' | head -1)
+
+    [ -n "$SUBJECT" ] || SUBJECT="no-subject"
+
+    SUBJECT=$(echo "$SUBJECT" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed 's/[^a-z0-9]/-/g' \
+        | sed 's/--*/-/g' \
+        | sed 's/^-//' \
+        | sed 's/-$//' \
+        | cut -c1-80)
+
+    FILEDATE=$(date -d "$DATEHDR" +%F 2>/dev/null || echo "unknown-date")
+
+    OUTFILE="${OUTDIR}/${FILEDATE}_${SUBJECT}_${MSGID}.eml"
+
+    cp "$FILE" "$OUTFILE"
+
+    echo "EXPORTED: $(basename "$OUTFILE")"
+
+done < "$TMP"
+
+rm -f "$TMP"
+
+echo
+echo "Output:"
+echo "$OUTDIR"
